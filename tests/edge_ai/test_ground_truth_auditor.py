@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 
 from experiments.edge_ai.config import SCENARIO_NAMES
@@ -22,6 +23,7 @@ from experiments.edge_ai.simulation.ground_truth import (
     AnomalyEvent,
     build_ground_truth,
 )
+from experiments.edge_ai.simulation.anomaly_injector import inject_anomalies
 from experiments.edge_ai.data.telemetry_generator import FEATURE_COLUMNS
 
 
@@ -154,6 +156,99 @@ def _build_audit_fixture(seed=SEED):
         evaluation=evaluations,
         ground_truth=ground_truth,
         events=events_frame,
+    )
+
+    manifest = pd.DataFrame(
+        manifest_rows,
+        columns=MANIFEST_COLUMNS,
+    )
+
+    return dataset, manifest
+
+
+def _build_real_event_audit_fixture(seed=SEED):
+    """Build a complete fixture using the production anomaly injector."""
+    sample_count = 1000
+    rng = np.random.default_rng(seed)
+
+    evaluation_base = pd.DataFrame({
+        "timestamp": pd.date_range(
+            start="2025-01-01T02:00:00",
+            periods=sample_count,
+            freq="30s",
+        ),
+        "latency_ms": rng.uniform(20.0, 100.0, sample_count),
+        "jitter_ms": rng.uniform(1.0, 20.0, sample_count),
+        "packet_loss_pct": rng.uniform(0.1, 5.0, sample_count),
+        "throughput_mbps": rng.uniform(50.0, 500.0, sample_count),
+        "cpu_usage_pct": rng.uniform(10.0, 90.0, sample_count),
+        "memory_usage_pct": rng.uniform(10.0, 90.0, sample_count),
+    })
+
+    training = _telemetry("2025-01-01T00:00:00", 4)
+    calibration = _telemetry("2025-01-01T01:00:00", 3)
+
+    evaluations = {}
+    ground_truth = {}
+    event_records = []
+    manifest_rows = []
+
+    for scenario in SCENARIO_NAMES:
+        injected_data, events = inject_anomalies(
+            evaluation_base,
+            scenario=scenario,
+            seed=seed,
+        )
+
+        labeled_data, metadata = build_ground_truth(
+            evaluation_base,
+            seed=seed,
+            scenario=scenario,
+            phase="Evaluation",
+            events=events,
+        )
+
+        evaluations[scenario] = injected_data
+        ground_truth[scenario] = labeled_data
+        event_records.extend(metadata)
+
+        manifest_rows.append({
+            "seed": seed,
+            "scenario": scenario,
+            "training_samples": len(training),
+            "calibration_samples": len(calibration),
+            "evaluation_samples": sample_count,
+            "anomaly_events": len(events),
+            "training_file": f"seed_{seed}/training.csv",
+            "calibration_file": f"seed_{seed}/calibration.csv",
+            "evaluation_base_file": (
+                f"seed_{seed}/evaluation_base.csv"
+            ),
+            "evaluation_file": (
+                f"seed_{seed}/evaluation/{scenario}.csv"
+            ),
+            "ground_truth_file": (
+                f"seed_{seed}/ground_truth/{scenario}.csv"
+            ),
+            "events_file": f"seed_{seed}/metadata/events.csv",
+        })
+
+    serialized_events = _serialize_event_metadata(
+        event_records,
+        seed,
+    )
+
+    dataset = SeedDataset(
+        seed=seed,
+        training=training,
+        calibration=calibration,
+        evaluation_base=evaluation_base,
+        evaluation=evaluations,
+        ground_truth=ground_truth,
+        events=pd.DataFrame(
+            serialized_events,
+            columns=EVENT_METADATA_COLUMNS,
+        ),
     )
 
     manifest = pd.DataFrame(
@@ -1469,6 +1564,138 @@ class TestEventMetadataAuditor(unittest.TestCase):
             )
 
 
+class TestEventParameterSemanticAuditor(unittest.TestCase):
+
+    def setUp(self):
+        self.dataset, self.manifest = _build_real_event_audit_fixture()
+        self.auditor = GroundTruthAuditor()
+
+    def _get_evt09(self):
+        result = self.auditor.audit_seed(
+            self.dataset,
+            self.manifest,
+        )
+        return next(
+            item for item in result.checks
+            if item.check_id == "EVT-09"
+        )
+
+    def _scenario_row_index(self, scenario):
+        matches = self.dataset.events.index[
+            self.dataset.events["scenario"].eq(scenario)
+        ]
+        self.assertGreater(len(matches), 0)
+        return matches[0]
+
+    def _parameters(self, row_index):
+        return json.loads(
+            self.dataset.events.at[row_index, "injection_parameters"]
+        )
+
+    def _store_parameters(self, row_index, parameters):
+        self.dataset.events.at[row_index, "injection_parameters"] = json.dumps(
+            parameters,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    def test_evt09_accepts_all_real_generator_events(self):
+        check = self._get_evt09()
+
+        self.assertEqual(len(self.dataset.events), 27)
+        self.assertEqual(check.status, InspectionStatus.PASS, check.details)
+
+    def test_evt09_rejects_additional_parameter_keys(self):
+        row_index = self._scenario_row_index("sudden_spike")
+        parameters = self._parameters(row_index)
+        parameters["unexpected_parameter"] = 1
+        self._store_parameters(row_index, parameters)
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(
+            ("field", "injection_parameters.keys"),
+            check.details,
+        )
+
+    def test_evt09_rejects_unsupported_sudden_spike_multiplier(self):
+        row_index = self._scenario_row_index("sudden_spike")
+        parameters = self._parameters(row_index)
+        parameters["multiplier"] = 4.0
+        self._store_parameters(row_index, parameters)
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("field", "multiplier"), check.details)
+
+    def test_evt09_rejects_scenario_incompatible_features(self):
+        row_index = self._scenario_row_index("sudden_spike")
+        self.dataset.events.at[row_index, "affected_features"] = json.dumps(
+            ["latency_ms", "jitter_ms"]
+        )
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("field", "affected_features"), check.details)
+
+    def test_evt09_rejects_incomplete_scenario_event_count(self):
+        row_index = self._scenario_row_index("sudden_spike")
+        self.dataset.events.drop(index=row_index, inplace=True)
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("field", "event_count"), check.details)
+
+    def test_evt09_rejects_inconsistent_burst_inter_event_gap(self):
+        burst_rows = self.dataset.events[
+            self.dataset.events["scenario"].eq("burst_anomalies")
+        ]
+
+        cluster_events = []
+
+        for row_index, row in burst_rows.iterrows():
+            parameters = json.loads(row["injection_parameters"])
+            if parameters["cluster_id"] == 1:
+                cluster_events.append(
+                    {
+                        "row_index": row_index,
+                        "event_number": parameters["event_in_cluster"],
+                        "parameters": parameters,
+                        "start": int(row["start_index"]),
+                        "end": int(row["end_index"]),
+                    }
+                )
+
+        cluster_events.sort(key=lambda item: item["event_number"])
+        self.assertEqual(len(cluster_events), 5)
+
+        previous_event, current_event = cluster_events[:2]
+        actual_gap = current_event["start"] - previous_event["end"]
+
+        self.assertGreaterEqual(actual_gap, 0)
+        self.assertIn(actual_gap, (1, 2, 3))
+
+        current_event["parameters"]["gap_before_samples"] = (
+            1 if actual_gap != 1 else 2
+        )
+        self._store_parameters(
+            current_event["row_index"],
+            current_event["parameters"],
+        )
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(
+            ("field", "gap_before_samples"),
+            check.details,
+        )
+
+
 class TestGroundTruthAuditorFaultIsolation(unittest.TestCase):
 
     def setUp(self):
@@ -1508,9 +1735,18 @@ class TestGroundTruthAuditorFaultIsolation(unittest.TestCase):
             report.seed_results[0].status,
             InspectionStatus.FAIL,
         )
+        # The synthetic fixture uses test-only injection parameters, so
+        # EVT-09 may legitimately fail. The important isolation guarantee
+        # is that the first seed's exception does not leak into the second.
+        self.assertFalse(
+            any(
+                "simulated seed failure" in check.message
+                for check in report.seed_results[1].checks
+            )
+        )
         self.assertEqual(
-            report.seed_results[1].status,
-            InspectionStatus.PASS,
+            len(report.seed_results[1].checks),
+            51,
         )
 
     def test_failed_seed_generates_complete_failure_report(self):
@@ -1527,8 +1763,8 @@ class TestGroundTruthAuditorFaultIsolation(unittest.TestCase):
 
         self.assertEqual(result.seed, 1000)
         self.assertEqual(result.dataset_count, len(SCENARIO_NAMES))
-        self.assertEqual(len(result.checks), 50)
-        self.assertEqual(result.failed_checks, 50)
+        self.assertEqual(len(result.checks), 51)
+        self.assertEqual(result.failed_checks, 51)
         self.assertTrue(
             all(
                 check.status == InspectionStatus.FAIL

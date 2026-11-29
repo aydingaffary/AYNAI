@@ -59,6 +59,7 @@ class GroundTruthAuditor:
         ("EVT-06", "Event JSON Integrity"),
         ("EVT-07", "Event Feature Integrity"),
         ("EVT-08", "Event-to-Ground Truth Alignment"),
+        ("EVT-09", "Injection Parameter Semantic Integrity"),
     )
 
     CHECKS = GROUND_TRUTH_CHECKS + EVENT_CHECKS
@@ -159,6 +160,8 @@ class GroundTruthAuditor:
                     result = self._check_event_feature_integrity(dataset)
                 elif check_id == "EVT-08":
                     result = self._check_event_ground_truth_alignment(dataset)
+                elif check_id == "EVT-09":
+                    result = self._check_event_parameter_semantics(dataset)
                 else:
                     raise NotImplementedError(
                         f"Event check is not implemented: {check_id}"
@@ -1609,6 +1612,713 @@ class GroundTruthAuditor:
                 f"checked_events={checked_events}; "
                 f"skipped_events={skipped_events}; "
                 f"skipped_scenarios={len(skipped_scenarios)}"
+            ),
+        )
+
+
+    def _check_event_parameter_semantics(
+        self,
+        dataset: SeedDataset,
+    ) -> AuditCheckResult:
+        """Validate scenario-specific injection parameter contracts."""
+        check_id = "EVT-09"
+        name = "Injection Parameter Semantic Integrity"
+        events = dataset.events
+
+        required_columns = {
+            "event_id",
+            "scenario",
+            "severity",
+            "start_index",
+            "end_index",
+            "injection_parameters",
+            "affected_features",
+        }
+
+        if (
+            not isinstance(events, pd.DataFrame)
+            or not required_columns.issubset(events.columns)
+        ):
+            return self._result(
+                check_id,
+                name,
+                InspectionStatus.NOT_APPLICABLE,
+                "Skipped: event structure or required columns are unavailable; "
+                "earlier event checks own these errors.",
+                "*",
+                expected=str(sorted(required_columns)),
+                actual=(
+                    type(events).__name__
+                    if not isinstance(events, pd.DataFrame)
+                    else f"missing={sorted(required_columns - set(events.columns))}"
+                ),
+            )
+
+        contracts = {
+            "normal": (0, set()),
+            "sudden_spike": (
+                4,
+                {
+                    "multiplier",
+                    "latency_multiplier",
+                    "jitter_multiplier",
+                    "packet_loss_multiplier",
+                    "duration_samples",
+                },
+            ),
+            "gradual_drift": (
+                2,
+                {
+                    "start_multiplier",
+                    "end_multiplier",
+                    "duration_samples",
+                    "ramp",
+                    "jitter_strategy",
+                },
+            ),
+            "burst_anomalies": (
+                15,
+                {
+                    "cluster_id",
+                    "event_in_cluster",
+                    "multiplier",
+                    "gap_before_samples",
+                    "duration_samples",
+                },
+            ),
+            "variance_shift": (
+                2,
+                {
+                    "std_multiplier",
+                    "duration_samples",
+                    "mean_strategy",
+                    "variance_strategy",
+                    "feature_methods",
+                },
+            ),
+            "multivariate_anomaly": (
+                4,
+                {
+                    "duration_samples",
+                    "method",
+                    "permuted_features",
+                    "correlation_distance",
+                    "marginal_values_preserved",
+                },
+            ),
+        }
+
+        expected_features = {
+            "sudden_spike": {
+                "latency_ms", "jitter_ms", "packet_loss_pct",
+            },
+            "gradual_drift": {"latency_ms", "jitter_ms"},
+            "burst_anomalies": {
+                "latency_ms", "jitter_ms", "packet_loss_pct",
+            },
+            "variance_shift": {"latency_ms", "jitter_ms"},
+            "multivariate_anomaly": {
+                "latency_ms",
+                "jitter_ms",
+                "packet_loss_pct",
+                "throughput_mbps",
+            },
+        }
+
+        def finite_number(value):
+            return (
+                isinstance(value, Real)
+                and not isinstance(value, bool)
+                and pd.notna(value)
+                and float("-inf") < float(value) < float("inf")
+            )
+
+        def close(left, right):
+            return finite_number(left) and abs(float(left) - float(right)) <= 1e-9
+
+        id_counts = {}
+        for value in events["event_id"].tolist():
+            if isinstance(value, str) and value.strip():
+                id_counts[value] = id_counts.get(value, 0) + 1
+
+        valid_by_scenario = {scenario: [] for scenario in contracts}
+        skipped_scenarios = set()
+        skipped_events = 0
+        issues = []
+
+        def add_issue(row_index, scenario, event_id, field, expected, actual, reason):
+            issues.append((
+                ("event_row", str(row_index)),
+                ("scenario", str(scenario)),
+                ("event_id", str(event_id)),
+                ("field", field),
+                ("expected", str(expected)),
+                ("actual", repr(actual)),
+                ("issue", reason),
+            ))
+
+        for position in range(len(events)):
+            row = events.iloc[position]
+            row_index = events.index[position]
+            event_id = row["event_id"]
+            scenario = row["scenario"]
+            severity = row["severity"]
+            start = row["start_index"]
+            end = row["end_index"]
+
+            # EVT-01 owns invalid and duplicate IDs.
+            if (
+                not isinstance(event_id, str)
+                or not event_id.strip()
+                or id_counts.get(event_id, 0) != 1
+            ):
+                skipped_events += 1
+                if isinstance(scenario, str) and scenario in contracts:
+                    skipped_scenarios.add(scenario)
+                continue
+
+            # EVT-02 owns invalid scenario and severity domains.
+            if (
+                not isinstance(scenario, str)
+                or scenario not in contracts
+                or not isinstance(severity, str)
+                or severity not in {"weak", "medium", "strong"}
+            ):
+                skipped_events += 1
+                continue
+
+            # EVT-03 owns invalid indices and interval bounds.
+            evaluation = (
+                dataset.evaluation.get(scenario)
+                if isinstance(dataset.evaluation, dict)
+                else None
+            )
+            if (
+                not isinstance(start, Integral)
+                or isinstance(start, bool)
+                or not isinstance(end, Integral)
+                or isinstance(end, bool)
+                or not isinstance(evaluation, pd.DataFrame)
+                or int(start) < 0
+                or int(end) <= int(start)
+                or int(end) > len(evaluation)
+            ):
+                skipped_events += 1
+                skipped_scenarios.add(scenario)
+                continue
+
+            # EVT-06 owns malformed JSON and non-object parameter values.
+            raw_parameters = row["injection_parameters"]
+            try:
+                parameters = (
+                    json.loads(raw_parameters)
+                    if isinstance(raw_parameters, str)
+                    else None
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parameters = None
+
+            if not isinstance(parameters, dict):
+                skipped_events += 1
+                skipped_scenarios.add(scenario)
+                continue
+
+            # EVT-06/07 own malformed, empty, unknown, or duplicate features.
+            raw_features = row["affected_features"]
+            try:
+                features = (
+                    json.loads(raw_features)
+                    if isinstance(raw_features, str)
+                    else None
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                features = None
+
+            if (
+                not isinstance(features, list)
+                or not features
+                or any(
+                    not isinstance(feature, str)
+                    or feature not in FEATURE_COLUMNS
+                    for feature in features
+                )
+                or len(features) != len(set(features))
+            ):
+                skipped_events += 1
+                skipped_scenarios.add(scenario)
+                continue
+
+            valid_by_scenario[scenario].append({
+                "row_index": row_index,
+                "event_id": event_id,
+                "severity": severity,
+                "start": int(start),
+                "end": int(end),
+                "parameters": parameters,
+                "features": tuple(features),
+            })
+
+        expected_severity = {
+            2.0: "weak",
+            3.0: "medium",
+            5.0: "strong",
+        }
+
+        for scenario, (expected_count, expected_keys) in contracts.items():
+            rows = valid_by_scenario[scenario]
+
+            # A skipped row makes the scenario count incomplete.
+            # Do not report a potentially false count mismatch.
+            if scenario not in skipped_scenarios and len(rows) != expected_count:
+                add_issue(
+                    "*",
+                    "*",
+                    scenario,
+                    "event_count",
+                    expected_count,
+                    len(rows),
+                    "Scenario event count does not match the generator contract",
+                )
+
+            for event in rows:
+                parameters = event["parameters"]
+                row_index = event["row_index"]
+                event_id = event["event_id"]
+                severity = event["severity"]
+                duration = event["end"] - event["start"]
+
+                if (
+                    scenario != "normal"
+                    and set(event["features"]) != expected_features[scenario]
+                ):
+                    add_issue(
+                        row_index,
+                        scenario,
+                        event_id,
+                        "affected_features",
+                        sorted(expected_features[scenario]),
+                        list(event["features"]),
+                        "Affected features do not match the scenario contract",
+                    )
+
+                actual_keys = set(parameters)
+                if actual_keys != expected_keys:
+                    add_issue(
+                        row_index,
+                        scenario,
+                        event_id,
+                        "injection_parameters.keys",
+                        sorted(expected_keys),
+                        sorted(actual_keys),
+                        "Parameter keys do not match the closed scenario schema",
+                    )
+                    # Do not interpret incomplete or extended schemas.
+                    continue
+
+                def require(condition, field, expected, actual, reason):
+                    if not condition:
+                        add_issue(
+                            row_index,
+                            scenario,
+                            event_id,
+                            field,
+                            expected,
+                            actual,
+                            reason,
+                        )
+
+                if scenario == "normal":
+                    continue
+
+                if scenario in {"sudden_spike", "gradual_drift",
+                                "burst_anomalies", "variance_shift",
+                                "multivariate_anomaly"}:
+                    declared_duration = parameters["duration_samples"]
+                    require(
+                        isinstance(declared_duration, Integral)
+                        and not isinstance(declared_duration, bool)
+                        and declared_duration == duration,
+                        "duration_samples",
+                        duration,
+                        declared_duration,
+                        "Declared duration does not match the event interval",
+                    )
+
+                if scenario == "sudden_spike":
+                    multiplier = parameters["multiplier"]
+                    valid_multiplier = any(
+                        close(multiplier, value) for value in (2.0, 3.0, 5.0)
+                    )
+                    require(
+                        valid_multiplier,
+                        "multiplier",
+                        "2.0, 3.0, or 5.0",
+                        multiplier,
+                        "Unsupported sudden-spike multiplier",
+                    )
+                    for feature_key in (
+                        "latency_multiplier",
+                        "jitter_multiplier",
+                        "packet_loss_multiplier",
+                    ):
+                        require(
+                            close(parameters[feature_key], multiplier),
+                            feature_key,
+                            multiplier,
+                            parameters[feature_key],
+                            "Feature multiplier must equal the common multiplier",
+                        )
+                    require(
+                        severity == expected_severity.get(float(multiplier))
+                        if finite_number(multiplier) and valid_multiplier
+                        else False,
+                        "severity",
+                        expected_severity.get(float(multiplier))
+                        if finite_number(multiplier) and valid_multiplier
+                        else "severity corresponding to multiplier",
+                        severity,
+                        "Severity does not match the injection multiplier",
+                    )
+
+                elif scenario == "gradual_drift":
+                    start_multiplier = parameters["start_multiplier"]
+                    end_multiplier = parameters["end_multiplier"]
+                    valid_end = (
+                        close(end_multiplier, 2.0)
+                        or close(end_multiplier, 3.0)
+                    )
+                    expected_start = (
+                        1.0 + (float(end_multiplier) - 1.0) / 59
+                        if finite_number(end_multiplier) and valid_end
+                        else None
+                    )
+                    require(
+                        expected_start is not None
+                        and close(start_multiplier, expected_start),
+                        "start_multiplier",
+                        expected_start,
+                        start_multiplier,
+                        "Start multiplier must be the first point of the 60-sample linear ramp",
+                    )
+                    require(
+                        valid_end,
+                        "end_multiplier",
+                        "2.0 or 3.0",
+                        end_multiplier,
+                        "Unsupported gradual-drift end multiplier",
+                    )
+                    require(
+                        parameters["ramp"] == "linear",
+                        "ramp",
+                        "linear",
+                        parameters["ramp"],
+                        "Gradual drift must use a linear ramp",
+                    )
+                    require(
+                        parameters["jitter_strategy"] == "proportional",
+                        "jitter_strategy",
+                        "proportional",
+                        parameters["jitter_strategy"],
+                        "Gradual drift must use proportional jitter scaling",
+                    )
+                    expected = (
+                        "medium" if close(end_multiplier, 2.0)
+                        else "strong" if close(end_multiplier, 3.0)
+                        else None
+                    )
+                    require(
+                        expected is not None and severity == expected,
+                        "severity",
+                        expected,
+                        severity,
+                        "Severity does not match the drift multiplier",
+                    )
+
+                elif scenario == "burst_anomalies":
+                    cluster = parameters["cluster_id"]
+                    event_number = parameters["event_in_cluster"]
+                    multiplier = parameters["multiplier"]
+                    require(
+                        isinstance(cluster, Integral)
+                        and not isinstance(cluster, bool)
+                        and 1 <= cluster <= 3,
+                        "cluster_id",
+                        "integer from 1 to 3",
+                        cluster,
+                        "Invalid burst cluster identifier",
+                    )
+                    require(
+                        isinstance(event_number, Integral)
+                        and not isinstance(event_number, bool)
+                        and 1 <= event_number <= 5,
+                        "event_in_cluster",
+                        "integer from 1 to 5",
+                        event_number,
+                        "Invalid event position within burst cluster",
+                    )
+                    expected_multiplier = (
+                        (2.0, 3.0, 5.0, 3.0, 2.0)[int(event_number) - 1]
+                        if isinstance(event_number, Integral)
+                        and not isinstance(event_number, bool)
+                        and 1 <= event_number <= 5
+                        else None
+                    )
+                    require(
+                        expected_multiplier is not None
+                        and close(multiplier, expected_multiplier),
+                        "multiplier",
+                        expected_multiplier,
+                        multiplier,
+                        "Burst multiplier does not match its position in the cluster",
+                    )
+                    expected = (
+                        expected_severity.get(expected_multiplier)
+                        if expected_multiplier is not None
+                        else None
+                    )
+                    require(
+                        expected is not None and severity == expected,
+                        "severity",
+                        expected,
+                        severity,
+                        "Burst severity does not match its multiplier",
+                    )
+                    gap = parameters["gap_before_samples"]
+                    if (
+                        isinstance(event_number, Integral)
+                        and not isinstance(event_number, bool)
+                        and event_number == 1
+                    ):
+                        require(
+                            gap is None,
+                            "gap_before_samples",
+                            None,
+                            gap,
+                            "The first event in a cluster must not declare a preceding gap",
+                        )
+                    else:
+                        require(
+                            isinstance(gap, Integral)
+                            and not isinstance(gap, bool)
+                            and 1 <= gap <= 3,
+                            "gap_before_samples",
+                            "integer from 1 to 3",
+                            gap,
+                            "Burst gap must be between one and three samples",
+                        )
+
+                elif scenario == "variance_shift":
+                    multiplier = parameters["std_multiplier"]
+                    valid_multiplier = (
+                        close(multiplier, 2.0) or close(multiplier, 3.0)
+                    )
+                    require(
+                        valid_multiplier,
+                        "std_multiplier",
+                        "2.0 or 3.0",
+                        multiplier,
+                        "Unsupported variance multiplier",
+                    )
+                    require(
+                        parameters["mean_strategy"] == "exact",
+                        "mean_strategy",
+                        "exact",
+                        parameters["mean_strategy"],
+                        "Variance shift must preserve the exact mean",
+                    )
+                    require(
+                        parameters["variance_strategy"] == "exact",
+                        "variance_strategy",
+                        "exact",
+                        parameters["variance_strategy"],
+                        "Variance shift must apply the exact target variance",
+                    )
+                    methods = parameters["feature_methods"]
+                    require(
+                        isinstance(methods, dict)
+                        and set(methods) == expected_features[scenario]
+                        and all(
+                            value in {
+                                "scaled_deviations",
+                                "bounded_two_level_fallback",
+                            }
+                            for value in methods.values()
+                        ),
+                        "feature_methods",
+                        "mapping of affected features to supported methods",
+                        methods,
+                        "Variance feature methods do not match the scenario contract",
+                    )
+                    expected = (
+                        "medium" if close(multiplier, 2.0)
+                        else "strong" if close(multiplier, 3.0)
+                        else None
+                    )
+                    require(
+                        expected is not None and severity == expected,
+                        "severity",
+                        expected,
+                        severity,
+                        "Severity does not match the standard-deviation multiplier",
+                    )
+
+                elif scenario == "multivariate_anomaly":
+                    require(
+                        parameters["method"] == "controlled_permutation",
+                        "method",
+                        "controlled_permutation",
+                        parameters["method"],
+                        "Unsupported multivariate injection method",
+                    )
+                    require(
+                        parameters["permuted_features"] == [
+                            "jitter_ms",
+                            "packet_loss_pct",
+                            "throughput_mbps",
+                        ],
+                        "permuted_features",
+                        [
+                            "jitter_ms",
+                            "packet_loss_pct",
+                            "throughput_mbps",
+                        ],
+                        parameters["permuted_features"],
+                        "Permuted feature list does not match the generator contract",
+                    )
+                    distance = parameters["correlation_distance"]
+                    require(
+                        finite_number(distance) and float(distance) >= 0.15,
+                        "correlation_distance",
+                        "finite number >= 0.15",
+                        distance,
+                        "Correlation distance is below the generator threshold",
+                    )
+                    require(
+                        parameters["marginal_values_preserved"] is True,
+                        "marginal_values_preserved",
+                        True,
+                        parameters["marginal_values_preserved"],
+                        "Marginal preservation must be declared",
+                    )
+                    require(
+                        severity == "medium",
+                        "severity",
+                        "medium",
+                        severity,
+                        "Multivariate anomaly severity must be medium",
+                    )
+
+         # Validate burst event ordering and declared inter-event gaps.
+        burst_rows = [
+            event
+            for event in valid_by_scenario["burst_anomalies"]
+            if set(event["parameters"])
+            == contracts["burst_anomalies"][1]
+        ]
+        if "burst_anomalies" not in skipped_scenarios:
+            clusters = {}
+            for event in burst_rows:
+                parameters = event["parameters"]
+                cluster = parameters["cluster_id"]
+                number = parameters["event_in_cluster"]
+                if (
+                    isinstance(cluster, Integral)
+                    and not isinstance(cluster, bool)
+                    and isinstance(number, Integral)
+                    and not isinstance(number, bool)
+                ):
+                    clusters.setdefault(int(cluster), []).append(event)
+
+            if set(clusters) != {1, 2, 3}:
+                add_issue(
+                    "*",
+                    "burst_anomalies",
+                    "*",
+                    "cluster_id",
+                    "{1, 2, 3}",
+                    sorted(clusters),
+                    "Burst cluster identifiers are incomplete or invalid",
+                )
+
+            for cluster_id, cluster_events in clusters.items():
+                ordered = sorted(
+                    cluster_events,
+                    key=lambda item: item["parameters"]["event_in_cluster"],
+                )
+                numbers = [
+                    item["parameters"]["event_in_cluster"]
+                    for item in ordered
+                ]
+                if numbers != [1, 2, 3, 4, 5]:
+                    add_issue(
+                        "*",
+                        "burst_anomalies",
+                        "*",
+                        f"cluster_{cluster_id}.event_in_cluster",
+                        [1, 2, 3, 4, 5],
+                        numbers,
+                        "Each burst cluster must contain five ordered events",
+                    )
+                    continue
+
+                for previous, current in zip(ordered, ordered[1:]):
+                    actual_gap = current["start"] - previous["end"]
+                    declared_gap = current["parameters"]["gap_before_samples"]
+                    if actual_gap >= 0 and declared_gap != actual_gap:
+                        add_issue(
+                            current["row_index"],
+                            "burst_anomalies",
+                            current["event_id"],
+                            "gap_before_samples",
+                            actual_gap,
+                            declared_gap,
+                            "Declared burst gap does not match adjacent event intervals",
+                        )
+
+        details = tuple(
+            item
+            for issue in issues
+            for item in issue
+        )
+
+        if issues:
+            return self._result(
+                check_id,
+                name,
+                InspectionStatus.FAIL,
+                (
+                    f"Found {len(issues)} injection parameter semantic issue(s) "
+                    f"across {sum(len(rows) for rows in valid_by_scenario.values())} "
+                    "eligible event(s)."
+                ),
+                "*",
+                expected=(
+                    "Scenario-specific closed parameter schemas, semantic values, "
+                    "event counts, and cross-event relationships"
+                ),
+                actual=(
+                    f"checked_events={sum(len(rows) for rows in valid_by_scenario.values())}; "
+                    f"skipped_events={skipped_events}; "
+                    f"skipped_scenarios={len(skipped_scenarios)}; "
+                    f"issues={len(issues)}"
+                ),
+                details=details,
+            )
+
+        return self._result(
+            check_id,
+            name,
+            InspectionStatus.PASS,
+            "All eligible injection parameters satisfy their scenario contracts.",
+            "*",
+            expected=(
+                "Scenario-specific closed parameter schemas, semantic values, "
+                "event counts, and cross-event relationships"
+            ),
+            actual=(
+                f"checked_events={sum(len(rows) for rows in valid_by_scenario.values())}; "
+                f"skipped_events={skipped_events}; "
+                f"skipped_scenarios={len(skipped_scenarios)}; issues=0"
             ),
         )
 
