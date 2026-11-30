@@ -1696,6 +1696,171 @@ class TestEventParameterSemanticAuditor(unittest.TestCase):
         )
 
 
+class TestEvaluationInjectionIntegrity(unittest.TestCase):
+
+    def setUp(self):
+        self.dataset, self.manifest = _build_real_event_audit_fixture()
+        self.auditor = GroundTruthAuditor()
+
+    def _get_evt10(self):
+        return self.auditor._check_evaluation_injection_integrity(
+            self.dataset
+        )
+
+    def _event_row(self, scenario):
+        matches = self.dataset.events.index[
+            self.dataset.events["scenario"].eq(scenario)
+        ]
+        self.assertGreater(len(matches), 0)
+        return matches[0]
+
+    def test_evt10_accepts_all_real_generator_scenarios(self):
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.PASS, check.details)
+        self.assertIn("checked_scenarios=6", check.actual)
+
+    def test_evt10_rejects_modified_normal_evaluation(self):
+        self.dataset.evaluation["normal"].loc[0, "latency_ms"] += 1.0
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("scenario", "normal"), check.details)
+        self.assertIn(("field", "latency_ms"), check.details)
+
+    def test_evt10_rejects_modified_injected_feature(self):
+        row_index = self._event_row("sudden_spike")
+        start = int(self.dataset.events.at[row_index, "start_index"])
+
+        self.dataset.evaluation["sudden_spike"].loc[
+            start, "latency_ms"
+        ] += 1.0
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("scenario", "sudden_spike"), check.details)
+        self.assertIn(("field", "latency_ms"), check.details)
+
+    def test_evt10_rejects_modified_unaffected_feature_inside_event(self):
+        row_index = self._event_row("sudden_spike")
+        start = int(self.dataset.events.at[row_index, "start_index"])
+
+        self.dataset.evaluation["sudden_spike"].loc[
+            start, "cpu_usage_pct"
+        ] += 1.0
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("field", "cpu_usage_pct"), check.details)
+
+    def test_evt10_rejects_changes_outside_event_intervals(self):
+        row_index = self._event_row("sudden_spike")
+        start = int(self.dataset.events.at[row_index, "start_index"])
+        outside_index = 0 if start != 0 else len(self.dataset.evaluation_base) - 1
+
+        self.dataset.evaluation["sudden_spike"].loc[
+            outside_index, "latency_ms"
+        ] += 1.0
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("field", "latency_ms"), check.details)
+
+    def test_evt10_rejects_timestamp_changes(self):
+        self.dataset.evaluation["normal"].loc[
+            0, "timestamp"
+        ] += pd.Timedelta(seconds=30)
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("field", "timestamp"), check.details)
+
+    def test_evt10_rejects_variance_mean_changes(self):
+        row_index = self._event_row("variance_shift")
+        start = int(self.dataset.events.at[row_index, "start_index"])
+
+        self.dataset.evaluation["variance_shift"].loc[
+            start, "latency_ms"
+        ] += 1.0
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("scenario", "variance_shift"), check.details)
+        self.assertTrue(
+            any(
+                value == "latency_ms.mean"
+                for field, value in check.details
+                if field == "field"
+            )
+        )
+
+    def test_evt10_rejects_multivariate_marginal_changes(self):
+        row_index = self._event_row("multivariate_anomaly")
+        start = int(self.dataset.events.at[row_index, "start_index"])
+
+        self.dataset.evaluation["multivariate_anomaly"].loc[
+            start, "jitter_ms"
+        ] += 0.01
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(("scenario", "multivariate_anomaly"), check.details)
+        self.assertIn(("field", "jitter_ms.marginal"), check.details)
+
+    def test_evt10_skips_scenario_with_malformed_severity(self):
+        row_index = self._event_row("sudden_spike")
+        self.dataset.events.at[row_index, "severity"] = None
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.PASS, check.details)
+        self.assertIn("skipped_scenarios=1", check.actual)
+
+    def test_evt10_is_not_applicable_when_all_evaluations_are_unverifiable(self):
+        for scenario in SCENARIO_NAMES:
+            self.dataset.evaluation[scenario] = (
+                self.dataset.evaluation[scenario].iloc[:-1].copy()
+            )
+
+        check = self._get_evt10()
+
+        self.assertEqual(
+            check.status,
+            InspectionStatus.NOT_APPLICABLE,
+        )
+
+    def test_evt10_does_not_modify_source_dataframes(self):
+        base_before = self.dataset.evaluation_base.copy(deep=True)
+        events_before = self.dataset.events.copy(deep=True)
+        evaluations_before = {
+            scenario: frame.copy(deep=True)
+            for scenario, frame in self.dataset.evaluation.items()
+        }
+
+        self._get_evt10()
+
+        pd.testing.assert_frame_equal(
+            self.dataset.evaluation_base,
+            base_before,
+        )
+        pd.testing.assert_frame_equal(
+            self.dataset.events,
+            events_before,
+        )
+        for scenario, expected in evaluations_before.items():
+            pd.testing.assert_frame_equal(
+                self.dataset.evaluation[scenario],
+                expected,
+            )
+
+
 class TestGroundTruthAuditorFaultIsolation(unittest.TestCase):
 
     def setUp(self):
@@ -1746,7 +1911,7 @@ class TestGroundTruthAuditorFaultIsolation(unittest.TestCase):
         )
         self.assertEqual(
             len(report.seed_results[1].checks),
-            51,
+            52,
         )
 
     def test_failed_seed_generates_complete_failure_report(self):
@@ -1763,8 +1928,8 @@ class TestGroundTruthAuditorFaultIsolation(unittest.TestCase):
 
         self.assertEqual(result.seed, 1000)
         self.assertEqual(result.dataset_count, len(SCENARIO_NAMES))
-        self.assertEqual(len(result.checks), 51)
-        self.assertEqual(result.failed_checks, 51)
+        self.assertEqual(len(result.checks), 52)
+        self.assertEqual(result.failed_checks, 52)
         self.assertTrue(
             all(
                 check.status == InspectionStatus.FAIL

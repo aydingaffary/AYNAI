@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import json
+
+import numpy as np
 from numbers import Integral, Real
 
 import pandas as pd
@@ -60,6 +62,7 @@ class GroundTruthAuditor:
         ("EVT-07", "Event Feature Integrity"),
         ("EVT-08", "Event-to-Ground Truth Alignment"),
         ("EVT-09", "Injection Parameter Semantic Integrity"),
+        ("EVT-10", "Evaluation Injection Integrity"),
     )
 
     CHECKS = GROUND_TRUTH_CHECKS + EVENT_CHECKS
@@ -162,6 +165,8 @@ class GroundTruthAuditor:
                     result = self._check_event_ground_truth_alignment(dataset)
                 elif check_id == "EVT-09":
                     result = self._check_event_parameter_semantics(dataset)
+                elif check_id == "EVT-10":
+                    result = self._check_evaluation_injection_integrity(dataset)
                 else:
                     raise NotImplementedError(
                         f"Event check is not implemented: {check_id}"
@@ -2318,6 +2323,681 @@ class GroundTruthAuditor:
             actual=(
                 f"checked_events={sum(len(rows) for rows in valid_by_scenario.values())}; "
                 f"skipped_events={skipped_events}; "
+                f"skipped_scenarios={len(skipped_scenarios)}; issues=0"
+            ),
+        )
+
+    def _check_evaluation_injection_integrity(
+        self,
+        dataset: SeedDataset,
+    ) -> AuditCheckResult:
+        """Verify injected evaluation data against the baseline and event contracts."""
+        check_id = "EVT-10"
+        name = "Evaluation Injection Integrity"
+
+        required_data_columns = {"timestamp", *FEATURE_COLUMNS}
+        required_event_columns = {
+            "event_id",
+            "scenario",
+            "severity",
+            "start_index",
+            "end_index",
+            "injection_parameters",
+            "affected_features",
+        }
+
+        base = dataset.evaluation_base
+        evaluations = dataset.evaluation
+        events = dataset.events
+
+        if (
+            not isinstance(base, pd.DataFrame)
+            or not required_data_columns.issubset(base.columns)
+            or not isinstance(evaluations, dict)
+            or not isinstance(events, pd.DataFrame)
+            or not required_event_columns.issubset(events.columns)
+        ):
+            return self._result(
+                check_id,
+                name,
+                InspectionStatus.NOT_APPLICABLE,
+                "Baseline, evaluation mapping, or event structure is unavailable.",
+                "*",
+                expected=(
+                    "evaluation_base and evaluation frames with timestamp and "
+                    "all telemetry features; complete event metadata"
+                ),
+                actual=(
+                    f"base={type(base).__name__}; "
+                    f"evaluations={type(evaluations).__name__}; "
+                    f"events={type(events).__name__}"
+                ),
+            )
+
+        if base.empty:
+            return self._result(
+                check_id,
+                name,
+                InspectionStatus.NOT_APPLICABLE,
+                "The baseline evaluation dataset is empty.",
+                "*",
+                expected="non-empty evaluation baseline",
+                actual="empty baseline",
+            )
+
+        expected_features = {
+            "sudden_spike": {
+                "latency_ms", "jitter_ms", "packet_loss_pct",
+            },
+            "gradual_drift": {
+                "latency_ms", "jitter_ms",
+            },
+            "burst_anomalies": {
+                "latency_ms", "jitter_ms", "packet_loss_pct",
+            },
+            "variance_shift": {
+                "latency_ms", "jitter_ms",
+            },
+            "multivariate_anomaly": {
+                "latency_ms",
+                "jitter_ms",
+                "packet_loss_pct",
+                "throughput_mbps",
+            },
+        }
+
+        permuted_features = (
+            "jitter_ms",
+            "packet_loss_pct",
+            "throughput_mbps",
+        )
+
+        skipped_scenarios = set()
+        eligible_events = {
+            scenario: [] for scenario in SCENARIO_NAMES
+        }
+        issues = []
+        checked_scenarios = []
+
+        def add_issue(scenario, event_id, field, expected, actual, reason):
+            issues.append((
+                ("scenario", str(scenario)),
+                ("event_id", str(event_id)),
+                ("field", str(field)),
+                ("expected", str(expected)),
+                ("actual", repr(actual)),
+                ("issue", str(reason)),
+            ))
+
+        def finite_number(value):
+            return (
+                isinstance(value, Real)
+                and not isinstance(value, bool)
+                and np.isfinite(float(value))
+            )
+
+        def close_array(left, right, *, rtol=1e-9, atol=1e-9):
+            try:
+                left_array = np.asarray(left, dtype=float)
+                right_array = np.asarray(right, dtype=float)
+                return (
+                    left_array.shape == right_array.shape
+                    and np.isfinite(left_array).all()
+                    and np.isfinite(right_array).all()
+                    and np.allclose(
+                        left_array,
+                        right_array,
+                        rtol=rtol,
+                        atol=atol,
+                    )
+                )
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        def parse_object(value):
+            try:
+                parsed = json.loads(value) if isinstance(value, str) else None
+            except (TypeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        def parse_list(value):
+            try:
+                parsed = json.loads(value) if isinstance(value, str) else None
+            except (TypeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, list) else None
+
+        id_counts = {}
+        for value in events["event_id"].tolist():
+            if isinstance(value, str) and value.strip():
+                id_counts[value] = id_counts.get(value, 0) + 1
+
+        # Independently establish the minimum metadata eligibility needed
+        # to interpret each event. Earlier EVT checks remain the owners of
+        # their respective metadata errors.
+        for position in range(len(events)):
+            row = events.iloc[position]
+            scenario = row["scenario"]
+            event_id = row["event_id"]
+
+            if not isinstance(scenario, str) or scenario not in SCENARIO_NAMES:
+                continue
+
+            def skip_event():
+                skipped_scenarios.add(scenario)
+
+            if (
+                not isinstance(event_id, str)
+                or not event_id.strip()
+                or id_counts.get(event_id, 0) != 1
+            ):
+                skip_event()
+                continue
+
+            severity = row["severity"]
+            if (
+                not isinstance(severity, str)
+                or severity not in {"weak", "medium", "strong"}
+            ):
+                skip_event()
+                continue
+
+            start = row["start_index"]
+            end = row["end_index"]
+
+            if (
+                not isinstance(start, Integral)
+                or isinstance(start, bool)
+                or not isinstance(end, Integral)
+                or isinstance(end, bool)
+                or int(start) < 0
+                or int(end) <= int(start)
+                or int(end) > len(base)
+            ):
+                skip_event()
+                continue
+
+            parameters = parse_object(row["injection_parameters"])
+            features = parse_list(row["affected_features"])
+
+            if parameters is None or features is None:
+                skip_event()
+                continue
+
+            if (
+                not features
+                or any(
+                    not isinstance(feature, str)
+                    or feature not in FEATURE_COLUMNS
+                    for feature in features
+                )
+                or len(features) != len(set(features))
+            ):
+                skip_event()
+                continue
+
+            if scenario == "normal":
+                skip_event()
+                continue
+
+            if set(features) != expected_features[scenario]:
+                skip_event()
+                continue
+
+            start = int(start)
+            end = int(end)
+            duration = end - start
+
+            if scenario == "sudden_spike":
+                multiplier = parameters.get("multiplier")
+                valid = (
+                    duration == 3
+                    and finite_number(multiplier)
+                    and all(
+                        finite_number(parameters.get(key))
+                        and np.isclose(
+                            float(parameters[key]),
+                            float(multiplier),
+                            rtol=1e-9,
+                            atol=1e-9,
+                        )
+                        for key in (
+                            "latency_multiplier",
+                            "jitter_multiplier",
+                            "packet_loss_multiplier",
+                        )
+                    )
+                )
+
+            elif scenario == "gradual_drift":
+                start_multiplier = parameters.get("start_multiplier")
+                end_multiplier = parameters.get("end_multiplier")
+                valid = (
+                    duration == 60
+                    and finite_number(start_multiplier)
+                    and finite_number(end_multiplier)
+                    and parameters.get("ramp") == "linear"
+                    and parameters.get("jitter_strategy") == "proportional"
+                )
+
+            elif scenario == "burst_anomalies":
+                valid = (
+                    duration == 2
+                    and finite_number(parameters.get("multiplier"))
+                )
+
+            elif scenario == "variance_shift":
+                methods = parameters.get("feature_methods")
+                valid = (
+                    duration == 60
+                    and finite_number(parameters.get("std_multiplier"))
+                    and isinstance(methods, dict)
+                    and set(methods) == expected_features[scenario]
+                    and all(
+                        isinstance(method, str)
+                        and method in {
+                            "scaled_deviations",
+                            "bounded_two_level_fallback",
+                        }
+                        for method in methods.values()
+                    )
+                )
+
+            else:
+                valid = (
+                    duration == 10
+                    and parameters.get("method") == "controlled_permutation"
+                    and parameters.get("permuted_features") == list(permuted_features)
+                    and parameters.get("marginal_values_preserved") is True
+                )
+
+            if not valid:
+                skip_event()
+                continue
+
+            eligible_events[scenario].append({
+                "event_id": event_id,
+                "start": start,
+                "end": end,
+                "parameters": parameters,
+            })
+
+        # A scenario with incomplete or ambiguous metadata is skipped as a
+        # whole, avoiding secondary conclusions based on partial ownership.
+        for scenario in SCENARIO_NAMES:
+            if scenario in skipped_scenarios:
+                continue
+
+            evaluation = evaluations.get(scenario)
+
+            if (
+                not isinstance(evaluation, pd.DataFrame)
+                or not required_data_columns.issubset(evaluation.columns)
+                or len(evaluation) != len(base)
+            ):
+                skipped_scenarios.add(scenario)
+                continue
+
+            checked_scenarios.append(scenario)
+
+            if not evaluation["timestamp"].reset_index(drop=True).equals(
+                base["timestamp"].reset_index(drop=True)
+            ):
+                add_issue(
+                    scenario, "*", "timestamp",
+                    "timestamps and sample order identical to baseline",
+                    "timestamp sequence differs",
+                    "Evaluation timestamps or sample order changed",
+                )
+
+            if scenario == "normal":
+                if eligible_events[scenario]:
+                    skipped_scenarios.add(scenario)
+                    checked_scenarios.remove(scenario)
+                    continue
+
+                for feature in FEATURE_COLUMNS:
+                    actual = evaluation[feature].to_numpy()
+                    expected = base[feature].to_numpy()
+
+                    if not np.array_equal(actual, expected):
+                        add_issue(
+                            scenario, "*", feature,
+                            "exact equality with evaluation_base",
+                            "feature values differ",
+                            "Normal evaluation must remain unchanged",
+                        )
+                continue
+
+            scenario_events = eligible_events[scenario]
+
+            if not scenario_events:
+                skipped_scenarios.add(scenario)
+                checked_scenarios.remove(scenario)
+                continue
+
+            ordered_events = sorted(
+                scenario_events,
+                key=lambda item: item["start"],
+            )
+
+            overlap = any(
+                current["start"] < previous["end"]
+                for previous, current in zip(
+                    ordered_events,
+                    ordered_events[1:],
+                )
+            )
+
+            if overlap:
+                skipped_scenarios.add(scenario)
+                checked_scenarios.remove(scenario)
+                continue
+
+            base_values = {}
+            evaluation_values = {}
+            numeric_valid = True
+
+            for feature in FEATURE_COLUMNS:
+                try:
+                    base_values[feature] = base[feature].to_numpy(dtype=float)
+                    evaluation_values[feature] = evaluation[
+                        feature
+                    ].to_numpy(dtype=float)
+                except (TypeError, ValueError, OverflowError):
+                    numeric_valid = False
+                    break
+
+                if (
+                    not np.isfinite(base_values[feature]).all()
+                    or not np.isfinite(evaluation_values[feature]).all()
+                ):
+                    numeric_valid = False
+                    break
+
+            if not numeric_valid:
+                add_issue(
+                    scenario, "*", "numeric_values",
+                    "finite numeric telemetry values",
+                    "non-numeric or non-finite values",
+                    "Evaluation telemetry cannot be compared safely",
+                )
+                continue
+
+            affected_mask = np.zeros(len(base), dtype=bool)
+            for event in ordered_events:
+                affected_mask[event["start"]:event["end"]] = True
+
+            if scenario in {
+                "sudden_spike",
+                "gradual_drift",
+                "burst_anomalies",
+            }:
+                for feature in FEATURE_COLUMNS:
+                    expected = base_values[feature].copy()
+
+                    for event in ordered_events:
+                        start = event["start"]
+                        end = event["end"]
+                        parameters = event["parameters"]
+
+                        if feature not in expected_features[scenario]:
+                            continue
+
+                        if scenario == "sudden_spike":
+                            expected[start:end] *= float(
+                                parameters["multiplier"]
+                            )
+
+                        elif scenario == "gradual_drift":
+                            ramp = np.linspace(
+                                float(parameters["start_multiplier"]),
+                                float(parameters["end_multiplier"]),
+                                end - start,
+                            )
+                            expected[start:end] *= ramp
+
+                        else:
+                            expected[start:end] *= float(
+                                parameters["multiplier"]
+                            )
+
+                    if not close_array(
+                        evaluation_values[feature],
+                        expected,
+                    ):
+                        add_issue(
+                            scenario, "*", feature,
+                            "baseline values with only the declared event transformations",
+                            "actual evaluation values differ",
+                            "Injected values or unaffected samples do not match the scenario contract",
+                        )
+
+            elif scenario == "variance_shift":
+                for feature in FEATURE_COLUMNS:
+                    actual = evaluation_values[feature]
+                    baseline = base_values[feature]
+
+                    if feature not in expected_features[scenario]:
+                        if not close_array(actual, baseline):
+                            add_issue(
+                                scenario, "*", feature,
+                                "unchanged baseline values",
+                                "feature values differ",
+                                "An unaffected feature changed",
+                            )
+                        continue
+
+                    if not close_array(
+                        actual[~affected_mask],
+                        baseline[~affected_mask],
+                    ):
+                        add_issue(
+                            scenario, "*", feature,
+                            "unchanged values outside event intervals",
+                            "values outside event intervals differ",
+                            "Variance injection modified samples outside its events",
+                        )
+
+                    for event in ordered_events:
+                        start = event["start"]
+                        end = event["end"]
+                        multiplier = float(
+                            event["parameters"]["std_multiplier"]
+                        )
+                        original = baseline[start:end]
+                        injected = actual[start:end]
+
+                        original_mean = float(np.mean(original))
+                        injected_mean = float(np.mean(injected))
+                        original_std = float(np.std(original, ddof=1))
+                        injected_std = float(np.std(injected, ddof=1))
+
+                        if not np.isclose(
+                            injected_mean,
+                            original_mean,
+                            rtol=1e-9,
+                            atol=1e-9,
+                        ):
+                            add_issue(
+                                scenario, event["event_id"], f"{feature}.mean",
+                                original_mean,
+                                injected_mean,
+                                "Variance injection did not preserve the event mean",
+                            )
+
+                        if not np.isclose(
+                            injected_std,
+                            original_std * multiplier,
+                            rtol=1e-9,
+                            atol=1e-9,
+                        ):
+                            add_issue(
+                                scenario, event["event_id"], f"{feature}.std",
+                                original_std * multiplier,
+                                injected_std,
+                                "Variance injection did not produce the target sample standard deviation",
+                            )
+
+            else:
+                for feature in FEATURE_COLUMNS:
+                    actual = evaluation_values[feature]
+                    baseline = base_values[feature]
+
+                    if feature not in permuted_features:
+                        if not close_array(actual, baseline):
+                            add_issue(
+                                scenario, "*", feature,
+                                "unchanged baseline values",
+                                "feature values differ",
+                                "A non-permuted feature changed",
+                            )
+                        continue
+
+                    if not close_array(
+                        actual[~affected_mask],
+                        baseline[~affected_mask],
+                    ):
+                        add_issue(
+                            scenario, "*", feature,
+                            "unchanged values outside event intervals",
+                            "values outside event intervals differ",
+                            "Multivariate injection modified samples outside its events",
+                        )
+
+                    for event in ordered_events:
+                        start = event["start"]
+                        end = event["end"]
+                        original = baseline[start:end]
+                        injected = actual[start:end]
+
+                        if not close_array(
+                            np.sort(original),
+                            np.sort(injected),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        ):
+                            add_issue(
+                                scenario, event["event_id"], f"{feature}.marginal",
+                                "exact preservation of sorted marginal values",
+                                "sorted marginal values differ",
+                                "Permutation changed the feature marginal distribution",
+                            )
+
+                for event in ordered_events:
+                    start = event["start"]
+                    end = event["end"]
+
+                    original_matrix = np.column_stack([
+                        base_values[feature][start:end]
+                        for feature in (
+                            "latency_ms",
+                            "jitter_ms",
+                            "packet_loss_pct",
+                            "throughput_mbps",
+                        )
+                    ])
+                    injected_matrix = np.column_stack([
+                        evaluation_values[feature][start:end]
+                        for feature in (
+                            "latency_ms",
+                            "jitter_ms",
+                            "packet_loss_pct",
+                            "throughput_mbps",
+                        )
+                    ])
+
+                    try:
+                        original_corr = np.corrcoef(
+                            original_matrix,
+                            rowvar=False,
+                        )
+                        injected_corr = np.corrcoef(
+                            injected_matrix,
+                            rowvar=False,
+                        )
+
+                        if (
+                            not np.isfinite(original_corr).all()
+                            or not np.isfinite(injected_corr).all()
+                        ):
+                            raise ValueError("non-finite correlation matrix")
+
+                        distance = float(np.linalg.norm(
+                            injected_corr - original_corr,
+                            ord="fro",
+                        ))
+
+                        if distance < 0.15:
+                            add_issue(
+                                scenario, event["event_id"], "correlation_distance",
+                                "Frobenius distance >= 0.15",
+                                distance,
+                                "Injected correlation structure did not change sufficiently",
+                            )
+
+                    except (ValueError, FloatingPointError):
+                        add_issue(
+                            scenario, event["event_id"], "correlation_matrix",
+                            "finite baseline and injected correlation matrices",
+                            "correlation matrix unavailable",
+                            "Correlation integrity could not be established",
+                        )
+
+        details = tuple(
+            item
+            for issue in issues
+            for item in issue
+        )
+
+        if issues:
+            return self._result(
+                check_id,
+                name,
+                InspectionStatus.FAIL,
+                (
+                    f"Found {len(issues)} evaluation injection integrity issue(s) "
+                    f"across {len(checked_scenarios)} checked scenario(s)."
+                ),
+                "*",
+                expected=(
+                    "Evaluation output must preserve baseline timestamps and "
+                    "unaffected values while satisfying each scenario's "
+                    "injection transformation"
+                ),
+                actual=(
+                    f"checked_scenarios={len(checked_scenarios)}; "
+                    f"skipped_scenarios={len(skipped_scenarios)}; "
+                    f"issues={len(issues)}"
+                ),
+                details=details,
+            )
+
+        if not checked_scenarios:
+            return self._result(
+                check_id,
+                name,
+                InspectionStatus.NOT_APPLICABLE,
+                "No scenario had sufficient independent metadata and data to verify injection integrity.",
+                "*",
+                expected="at least one independently verifiable evaluation scenario",
+                actual=f"skipped_scenarios={len(skipped_scenarios)}",
+            )
+
+        return self._result(
+            check_id,
+            name,
+            InspectionStatus.PASS,
+            "All independently verifiable evaluation scenarios satisfy their injection integrity contracts.",
+            "*",
+            expected=(
+                "Baseline preservation, exact timestamps, permitted feature "
+                "transformations, variance integrity, and multivariate "
+                "marginal/correlation integrity"
+            ),
+            actual=(
+                f"checked_scenarios={len(checked_scenarios)}; "
                 f"skipped_scenarios={len(skipped_scenarios)}; issues=0"
             ),
         )
