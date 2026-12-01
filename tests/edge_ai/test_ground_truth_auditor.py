@@ -1814,6 +1814,62 @@ class TestEvaluationInjectionIntegrity(unittest.TestCase):
         self.assertIn(("scenario", "multivariate_anomaly"), check.details)
         self.assertIn(("field", "jitter_ms.marginal"), check.details)
 
+    def test_evt10_rejects_multivariate_correlation_metadata_mismatch(self):
+        row_index = self._event_row("multivariate_anomaly")
+
+        parameters = json.loads(
+            self.dataset.events.at[
+                row_index, "injection_parameters"
+            ]
+        )
+        parameters["correlation_distance"] += 0.01
+
+        self.dataset.events.at[
+            row_index, "injection_parameters"
+        ] = json.dumps(parameters)
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertTrue(
+            any(
+                value == "correlation_distance.metadata"
+                for field, value in check.details
+                if field == "field"
+            ),
+            check.details,
+        )
+
+    def test_evt10_rejects_insufficient_multivariate_correlation_change(self):
+        row_index = self._event_row("multivariate_anomaly")
+
+        event = self.dataset.events.loc[row_index]
+        start = int(event["start_index"])
+        end = int(event["end_index"])
+
+        parameters = json.loads(event["injection_parameters"])
+        permuted_features = parameters["permuted_features"]
+
+        for feature in permuted_features:
+            self.dataset.evaluation["multivariate_anomaly"].loc[
+                start:end, feature
+            ] = self.dataset.evaluation_base.loc[
+                start:end, feature
+            ].to_numpy()
+
+        check = self._get_evt10()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertTrue(
+            any(
+                value == "correlation_distance"
+                for field, value in check.details
+                if field == "field"
+            ),
+            check.details,
+        )
+
+
     def test_evt10_skips_scenario_with_malformed_severity(self):
         row_index = self._event_row("sudden_spike")
         self.dataset.events.at[row_index, "severity"] = None

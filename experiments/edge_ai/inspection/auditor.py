@@ -2605,11 +2605,14 @@ class GroundTruthAuditor:
                 )
 
             else:
+                declared_distance = parameters.get("correlation_distance")
                 valid = (
                     duration == 10
                     and parameters.get("method") == "controlled_permutation"
                     and parameters.get("permuted_features") == list(permuted_features)
                     and parameters.get("marginal_values_preserved") is True
+                    and finite_number(declared_distance)
+                    and float(declared_distance) >= 0.15
                 )
 
             if not valid:
@@ -2928,6 +2931,25 @@ class GroundTruthAuditor:
                             injected_corr - original_corr,
                             ord="fro",
                         ))
+
+                        declared_distance = float(
+                            event["parameters"]["correlation_distance"]
+                        )
+
+                        if not np.isclose(
+                            distance,
+                            declared_distance,
+                            rtol=1e-9,
+                            atol=1e-9,
+                        ):
+                            add_issue(
+                                scenario,
+                                event["event_id"],
+                                "correlation_distance.metadata",
+                                declared_distance,
+                                distance,
+                                "Computed correlation distance does not match injection metadata",
+                            )
 
                         if distance < 0.15:
                             add_issue(
