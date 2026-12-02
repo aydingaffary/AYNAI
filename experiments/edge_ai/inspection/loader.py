@@ -31,6 +31,29 @@ class DatasetLoadError(RuntimeError):
     """Raised when a dataset cannot be safely loaded or validated."""
 
 
+class ManifestSnapshot:
+    """Validated, loader-bound snapshot of a manifest."""
+
+    def __init__(
+        self,
+        manifest: pd.DataFrame,
+        validation: ManifestValidationResult,
+        owner_token: object,
+    ) -> None:
+        self._manifest = manifest.copy(deep=True)
+        self.validation = validation
+        self._owner_token = owner_token
+
+    @property
+    def manifest(self) -> pd.DataFrame:
+        """Return an independent copy of the manifest."""
+        return self._manifest.copy(deep=True)
+
+    @property
+    def is_valid(self) -> bool:
+        return self.validation.is_valid
+
+
 class DatasetLoader:
     """Validate and lazily load read-only experiment datasets."""
 
@@ -49,6 +72,7 @@ class DatasetLoader:
         self.experiment_config = experiment_config
         self.validation_mode = validation_mode
         self.experiment_config.validate()
+        self._snapshot_owner_token = object()
 
     def _safe_path(
         self,
@@ -90,25 +114,62 @@ class DatasetLoader:
 
         return path
 
+    def prepare_manifest(
+        self,
+        check_files: bool = True,
+    ) -> ManifestSnapshot:
+        """Read and validate the manifest once, producing a reusable snapshot."""
+        try:
+            manifest = pd.read_csv(self._manifest_path())
+        except Exception as exc:
+            validation = ManifestValidationResult(
+                status=InspectionStatus.FAIL,
+                expected_seeds=self.experiment_config.seeds,
+                observed_seeds=(),
+                dataset_count=0,
+                errors=(f"Cannot read manifest: {exc}",),
+            )
+            return ManifestSnapshot(
+                pd.DataFrame(columns=MANIFEST_COLUMNS),
+                validation,
+                self._snapshot_owner_token,
+            )
+
+        validation = self.validate_manifest(
+            check_files=check_files,
+            manifest=manifest,
+        )
+
+        return ManifestSnapshot(
+            manifest,
+            validation,
+            self._snapshot_owner_token,
+        )
+
     def validate_manifest(
         self,
         check_files: bool = True,
+        *,
+        manifest: pd.DataFrame | None = None,
     ) -> ManifestValidationResult:
         """Validate manifest schema, coverage, paths, and sample counts."""
         expected_seeds = self.experiment_config.seeds
         errors: list[str] = []
         warnings: list[str] = []
 
-        try:
-            manifest = pd.read_csv(self._manifest_path())
-        except Exception as exc:
-            return ManifestValidationResult(
-                status=InspectionStatus.FAIL,
-                expected_seeds=expected_seeds,
-                observed_seeds=(),
-                dataset_count=0,
-                errors=(f"Cannot read manifest: {exc}",),
-            )
+        if manifest is None:
+            try:
+                manifest = pd.read_csv(self._manifest_path())
+            except Exception as exc:
+                return ManifestValidationResult(
+                    status=InspectionStatus.FAIL,
+                    expected_seeds=expected_seeds,
+                    observed_seeds=(),
+                    dataset_count=0,
+                    errors=(f"Cannot read manifest: {exc}",),
+                )
+        else:
+            manifest = manifest.copy(deep=True)
 
         if tuple(manifest.columns) != MANIFEST_COLUMNS:
             return ManifestValidationResult(
@@ -727,44 +788,63 @@ class DatasetLoader:
             events=events,
         )
 
+    def _resolve_snapshot(
+        self,
+        snapshot: ManifestSnapshot,
+    ) -> pd.DataFrame:
+        """Verify snapshot ownership and validity before using its data."""
+        if not isinstance(snapshot, ManifestSnapshot):
+            raise TypeError("snapshot must be a ManifestSnapshot")
+
+        if snapshot._owner_token is not self._snapshot_owner_token:
+            raise DatasetLoadError(
+                "Manifest snapshot belongs to a different DatasetLoader"
+            )
+
+        if not snapshot.is_valid:
+            raise DatasetLoadError(
+                "Manifest validation failed: "
+                + "; ".join(snapshot.validation.errors)
+            )
+
+        return snapshot.manifest
+
     def load_seed_dataset(
         self,
         seed: int,
         check_manifest_files: bool = True,
+        *,
+        snapshot: ManifestSnapshot | None = None,
     ) -> SeedDataset:
-        """Validate the manifest and load one complete seed."""
+        """Load one seed, optionally reusing a validated manifest snapshot."""
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise TypeError("seed must be an integer")
 
-        result = self.validate_manifest(
-            check_files=check_manifest_files
-        )
-
-        if not result.is_valid:
-            raise DatasetLoadError(
-                "Manifest validation failed: "
-                + "; ".join(result.errors)
+        if snapshot is None:
+            snapshot = self.prepare_manifest(
+                check_files=check_manifest_files
             )
+
+        manifest = self._resolve_snapshot(snapshot)
+        result = snapshot.validation
 
         if seed not in result.expected_seeds:
             raise DatasetLoadError(
                 f"Seed {seed} is not expected by the experiment configuration"
             )
 
-        manifest = pd.read_csv(self._manifest_path())
         return self._load_seed(manifest, seed)
 
-    def iter_seed_datasets(self) -> Iterator[SeedDataset]:
-        """Yield validated seed datasets one at a time."""
-        result = self.validate_manifest()
+    def iter_seed_datasets(
+        self,
+        *,
+        snapshot: ManifestSnapshot | None = None,
+    ) -> Iterator[SeedDataset]:
+        """Yield validated seed datasets using one manifest snapshot."""
+        if snapshot is None:
+            snapshot = self.prepare_manifest()
 
-        if not result.is_valid:
-            raise DatasetLoadError(
-                "Manifest validation failed: "
-                + "; ".join(result.errors)
-            )
+        manifest = self._resolve_snapshot(snapshot)
 
-        manifest = pd.read_csv(self._manifest_path())
-
-        for seed in result.expected_seeds:
+        for seed in snapshot.validation.expected_seeds:
             yield self._load_seed(manifest, seed)

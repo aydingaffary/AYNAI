@@ -620,5 +620,118 @@ class TestDatasetLoader(unittest.TestCase):
                 validation_mode="unknown",
             )
 
+
+    def test_prepare_manifest_returns_valid_snapshot(self):
+        loader = self._loader("audit")
+
+        snapshot = loader.prepare_manifest()
+
+        self.assertTrue(snapshot.is_valid)
+        self.assertEqual(
+            snapshot.validation.expected_seeds,
+            self.config.seeds,
+        )
+        self.assertEqual(
+            len(snapshot.manifest),
+            12,
+        )
+
+    def test_snapshot_manifest_property_returns_independent_copy(self):
+        loader = self._loader("audit")
+        snapshot = loader.prepare_manifest()
+
+        exposed_manifest = snapshot.manifest
+        exposed_manifest.loc[0, "seed"] = -1
+
+        self.assertEqual(
+            snapshot.manifest.loc[0, "seed"],
+            1000,
+        )
+
+    def test_snapshot_reuses_manifest_without_rereading_file(self):
+        loader = self._loader("audit")
+
+        with patch.object(
+            loader,
+            "_manifest_path",
+            wraps=loader._manifest_path,
+        ) as manifest_path:
+            snapshot = loader.prepare_manifest()
+
+            first = loader.load_seed_dataset(
+                1000,
+                snapshot=snapshot,
+            )
+            second = loader.load_seed_dataset(
+                1001,
+                snapshot=snapshot,
+            )
+
+        self.assertEqual(first.seed, 1000)
+        self.assertEqual(second.seed, 1001)
+        manifest_path.assert_called_once()
+
+    def test_snapshot_from_another_loader_is_rejected(self):
+        first_loader = self._loader("audit")
+        second_loader = self._loader("audit")
+
+        snapshot = first_loader.prepare_manifest()
+
+        with self.assertRaises(DatasetLoadError):
+            second_loader.load_seed_dataset(
+                1000,
+                snapshot=snapshot,
+            )
+
+    def test_invalid_snapshot_cannot_load_seed(self):
+        manifest_path = self.root / "manifest.csv"
+        manifest = pd.read_csv(manifest_path)
+
+        manifest.loc[0, "training_file"] = "../outside.csv"
+        manifest.to_csv(manifest_path, index=False)
+
+        loader = self._loader("audit")
+        snapshot = loader.prepare_manifest()
+
+        self.assertFalse(snapshot.is_valid)
+
+        with self.assertRaises(DatasetLoadError):
+            loader.load_seed_dataset(
+                1000,
+                snapshot=snapshot,
+            )
+
+
+    def test_iter_seed_datasets_reuses_snapshot_without_rereading_manifest(self):
+        loader = self._loader("audit")
+
+        with patch.object(
+            loader,
+            "_manifest_path",
+            wraps=loader._manifest_path,
+        ) as manifest_path:
+            snapshot = loader.prepare_manifest()
+            datasets = tuple(
+                loader.iter_seed_datasets(snapshot=snapshot)
+            )
+
+        self.assertEqual(
+            tuple(dataset.seed for dataset in datasets),
+            self.config.seeds,
+        )
+        self.assertEqual(len(datasets), 2)
+        manifest_path.assert_called_once()
+
+    def test_iter_seed_datasets_rejects_snapshot_from_another_loader(self):
+        first_loader = self._loader("audit")
+        second_loader = self._loader("audit")
+
+        snapshot = first_loader.prepare_manifest()
+
+        with self.assertRaises(DatasetLoadError):
+            tuple(
+                second_loader.iter_seed_datasets(snapshot=snapshot)
+            )
+
 if __name__ == "__main__":
     unittest.main()
