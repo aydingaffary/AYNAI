@@ -3,6 +3,7 @@
 
 import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 
 import pandas as pd
@@ -369,3 +370,110 @@ class TestStructuralInspector(unittest.TestCase):
         self.assertEqual(report.status, InspectionStatus.FAIL)
         self.assertEqual(report.seeds_inspected, 0)
         self.assertTrue(report.errors)
+
+    def _preloaded_datasets(self):
+        loader = self._loader()
+        snapshot = loader.prepare_manifest(check_files=False)
+
+        return tuple(
+            loader.load_seed_dataset(seed, snapshot=snapshot)
+            for seed in self.config.seeds
+        )
+
+    def test_inspect_datasets_accepts_preloaded_datasets(self):
+        datasets = self._preloaded_datasets()
+        inspector = StructuralInspector(
+            Mock(),
+            experiment_config=self.config,
+        )
+
+        report = inspector.inspect_datasets(datasets)
+
+        self.assertEqual(report.status, InspectionStatus.PASS)
+        self.assertEqual(report.seeds_inspected, 2)
+        self.assertEqual(report.datasets_inspected, 12)
+        self.assertEqual(report.passed_checks, 12)
+        self.assertEqual(report.failed_checks, 0)
+
+    def test_inspect_datasets_does_not_call_loader(self):
+        datasets = self._preloaded_datasets()
+        loader = Mock()
+        inspector = StructuralInspector(
+            loader,
+            experiment_config=self.config,
+        )
+
+        inspector.inspect_datasets(datasets)
+
+        loader.validate_manifest.assert_not_called()
+        loader.load_seed_dataset.assert_not_called()
+        loader.iter_seed_datasets.assert_not_called()
+
+    def test_inspect_datasets_supports_partial_seed_collection(self):
+        datasets = self._preloaded_datasets()[:1]
+        inspector = StructuralInspector(
+            Mock(),
+            experiment_config=self.config,
+        )
+
+        report = inspector.inspect_datasets(datasets)
+
+        self.assertEqual(report.status, InspectionStatus.PASS)
+        self.assertEqual(report.seeds_inspected, 1)
+        self.assertEqual(report.datasets_inspected, 6)
+        self.assertEqual(report.passed_checks, 6)
+
+    def test_inspect_datasets_returns_not_applicable_for_empty_input(self):
+        inspector = StructuralInspector(
+            Mock(),
+            experiment_config=self.config,
+        )
+
+        report = inspector.inspect_datasets(())
+
+        self.assertEqual(
+            report.status,
+            InspectionStatus.NOT_APPLICABLE,
+        )
+        self.assertEqual(report.seeds_inspected, 0)
+        self.assertEqual(report.datasets_inspected, 0)
+        self.assertEqual(report.passed_checks, 0)
+        self.assertEqual(report.failed_checks, 0)
+
+    def test_inspect_datasets_rejects_duplicate_seeds(self):
+        dataset = self._preloaded_datasets()[0]
+        inspector = StructuralInspector(
+            Mock(),
+            experiment_config=self.config,
+        )
+
+        with self.assertRaises(ValueError):
+            inspector.inspect_datasets((dataset, dataset))
+
+    def test_inspect_datasets_rejects_non_dataset_items(self):
+        inspector = StructuralInspector(
+            Mock(),
+            experiment_config=self.config,
+        )
+
+        with self.assertRaises(TypeError):
+            inspector.inspect_datasets((object(),))
+
+    def test_inspect_datasets_rejects_unexpected_seed(self):
+        dataset = self._preloaded_datasets()[0]
+        unexpected_dataset = type(dataset)(
+            seed=9999,
+            training=dataset.training,
+            calibration=dataset.calibration,
+            evaluation_base=dataset.evaluation_base,
+            evaluation=dataset.evaluation,
+            ground_truth=dataset.ground_truth,
+            events=dataset.events,
+        )
+        inspector = StructuralInspector(
+            Mock(),
+            experiment_config=self.config,
+        )
+
+        with self.assertRaises(ValueError):
+            inspector.inspect_datasets((unexpected_dataset,))

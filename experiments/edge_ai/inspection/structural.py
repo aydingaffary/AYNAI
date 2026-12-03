@@ -241,6 +241,125 @@ class StructuralInspector:
             errors=errors,
         )
 
+    def inspect_datasets(
+        self,
+        datasets: Sequence[SeedDataset],
+    ) -> StructuralInspectionReport:
+        """Inspect preloaded seed datasets without accessing the loader."""
+
+        if not isinstance(datasets, Sequence):
+            raise TypeError("datasets must be a sequence of SeedDataset objects")
+
+        expected_seeds = set(self.experiment_config.seeds)
+        observed_seeds: set[int] = set()
+
+        # Validate the complete input before running any structural checks.
+        for dataset in datasets:
+            if not isinstance(dataset, SeedDataset):
+                raise TypeError(
+                    "every item in datasets must be a SeedDataset"
+                )
+
+            seed = dataset.seed
+
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise TypeError("dataset seed must be an integer")
+
+            if seed not in expected_seeds:
+                raise ValueError(
+                    f"Seed {seed} is not expected by the experiment configuration"
+                )
+
+            if seed in observed_seeds:
+                raise ValueError(f"Duplicate dataset for seed {seed}")
+
+            observed_seeds.add(seed)
+
+        if not datasets:
+            return StructuralInspectionReport(
+                status=InspectionStatus.NOT_APPLICABLE,
+                seeds_inspected=0,
+                datasets_inspected=0,
+                passed_checks=0,
+                warning_checks=0,
+                failed_checks=0,
+                seed_results=(),
+            )
+
+        seed_results: list[SeedInspectionStatus] = []
+        errors: list[str] = []
+        failed_checks = 0
+
+        structural_check_ids = (
+            "STR-01",
+            "STR-02",
+            "STR-03",
+            "STR-04",
+            "STR-05",
+            "STR-06",
+        )
+
+        for dataset in datasets:
+            try:
+                seed_errors = self._run_checks(dataset)
+            except Exception as exc:
+                message = (
+                    f"Seed {dataset.seed} structural inspection failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                seed_results.append(
+                    SeedInspectionStatus(
+                        seed=dataset.seed,
+                        status=InspectionStatus.FAIL,
+                        errors=(message,),
+                    )
+                )
+                errors.append(message)
+                failed_checks += len(structural_check_ids)
+                continue
+
+            result = SeedInspectionStatus(
+                seed=dataset.seed,
+                status=(
+                    InspectionStatus.FAIL
+                    if seed_errors
+                    else InspectionStatus.PASS
+                ),
+                errors=seed_errors,
+            )
+            seed_results.append(result)
+            errors.extend(seed_errors)
+
+            failed_check_ids = {
+                check_id
+                for check_id in structural_check_ids
+                if any(
+                    error.startswith(check_id)
+                    for error in seed_errors
+                )
+            }
+            failed_checks += len(failed_check_ids)
+
+        total_checks = len(seed_results) * len(structural_check_ids)
+        passed_checks = total_checks - failed_checks
+
+        return StructuralInspectionReport(
+            status=(
+                InspectionStatus.FAIL
+                if errors
+                else InspectionStatus.PASS
+            ),
+            seeds_inspected=len(seed_results),
+            datasets_inspected=(
+                len(seed_results) * len(SCENARIO_NAMES)
+            ),
+            passed_checks=passed_checks,
+            warning_checks=0,
+            failed_checks=failed_checks,
+            seed_results=tuple(seed_results),
+            errors=tuple(errors),
+        )
+
     def inspect(self) -> StructuralInspectionReport:
         """Inspect all configured seeds and aggregate structural results."""
 
