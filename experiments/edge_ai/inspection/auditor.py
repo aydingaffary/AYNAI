@@ -1236,7 +1236,7 @@ class GroundTruthAuditor:
         self,
         dataset: SeedDataset,
     ) -> AuditCheckResult:
-        """Validate affected features against scenario datasets."""
+        """Validate affected features against Evaluation datasets."""
         check_id, name = "EVT-07", "Event Feature Integrity"
         events = dataset.events
 
@@ -1300,12 +1300,6 @@ class GroundTruthAuditor:
                 if isinstance(dataset.evaluation, dict)
                 else None
             )
-            ground_truth = (
-                dataset.ground_truth.get(scenario)
-                if isinstance(dataset.ground_truth, dict)
-                else None
-            )
-
             for feature in features:
                 if feature in seen_features:
                     issues.append(
@@ -1338,21 +1332,6 @@ class GroundTruthAuditor:
                         )
                     )
 
-                if (
-                    not isinstance(ground_truth, pd.DataFrame)
-                    or feature not in ground_truth.columns
-                ):
-                    issues.append(
-                        (
-                            ("event_row", str(row_index)),
-                            ("event_id", str(event_id)),
-                            ("event_scenario", str(scenario)),
-                            ("feature", feature),
-                            ("data_source", "ground_truth"),
-                            ("issue", "Affected feature is missing"),
-                        )
-                    )
-
         details = tuple(
             detail
             for issue in issues
@@ -1370,8 +1349,7 @@ class GroundTruthAuditor:
                 ),
                 "*",
                 expected=(
-                    "Unique affected features present in both "
-                    "Evaluation and Ground Truth"
+                    "Unique affected features present in Evaluation"
                 ),
                 actual=f"{len(issues)} issue(s)",
                 details=details,
@@ -1383,7 +1361,7 @@ class GroundTruthAuditor:
             InspectionStatus.PASS,
             (
                 f"All {checked_events} valid event(s) reference unique "
-                "features present in Evaluation and Ground Truth."
+                "features present in Evaluation."
             ),
             "*",
             expected="Unique affected features present in both datasets",

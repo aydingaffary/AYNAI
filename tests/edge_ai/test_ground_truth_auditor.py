@@ -16,6 +16,7 @@ from experiments.edge_ai.inspection.models import (
 from experiments.edge_ai.inspection.auditor import GroundTruthAuditor
 from experiments.edge_ai.pipeline.dataset_builder import (
     EVENT_METADATA_COLUMNS,
+    GROUND_TRUTH_COLUMNS,
     MANIFEST_COLUMNS,
     _serialize_event_metadata,
 )
@@ -112,7 +113,9 @@ def _build_audit_fixture(seed=SEED):
         )
 
         evaluations[scenario] = evaluation_base.copy(deep=True)
-        ground_truth[scenario] = labeled_data
+        ground_truth[scenario] = labeled_data.loc[
+            :, list(GROUND_TRUTH_COLUMNS)
+        ].copy()
         event_records.extend(metadata)
 
         manifest_rows.append(
@@ -209,7 +212,9 @@ def _build_real_event_audit_fixture(seed=SEED):
         )
 
         evaluations[scenario] = injected_data
-        ground_truth[scenario] = labeled_data
+        ground_truth[scenario] = labeled_data.loc[
+            :, list(GROUND_TRUTH_COLUMNS)
+        ].copy()
         event_records.extend(metadata)
 
         manifest_rows.append({
@@ -1327,20 +1332,11 @@ class TestEventMetadataAuditor(unittest.TestCase):
         self.assertIn(("data_source", "evaluation"), check.details)
         self.assertIn(("feature", feature), check.details)
 
-    def test_evt07_rejects_feature_missing_from_ground_truth(self):
-        event = self.dataset.events.iloc[0]
-        scenario = event["scenario"]
-        feature = json.loads(event["affected_features"])[0]
-
-        self.dataset.ground_truth[scenario] = (
-            self.dataset.ground_truth[scenario].drop(columns=[feature])
-        )
-
+    def test_evt07_does_not_require_features_in_ground_truth(self):
         check = self._get_evt07()
 
-        self.assertEqual(check.status, InspectionStatus.FAIL)
-        self.assertIn(("data_source", "ground_truth"), check.details)
-        self.assertIn(("feature", feature), check.details)
+        self.assertEqual(check.status, InspectionStatus.PASS)
+        self.assertIn("5 valid event(s)", check.actual)
 
     def test_evt07_reports_multiple_independent_feature_errors(self):
         event = self.dataset.events.iloc[0]
@@ -1358,22 +1354,15 @@ class TestEventMetadataAuditor(unittest.TestCase):
                 columns=[first_feature]
             )
         )
-        self.dataset.ground_truth[scenario] = (
-            self.dataset.ground_truth[scenario].drop(
-                columns=[second_feature]
-            )
-        )
-
         check = self._get_evt07()
 
         self.assertEqual(check.status, InspectionStatus.FAIL)
-        self.assertIn("3 issue(s)", check.actual)
+        self.assertIn("2 issue(s)", check.actual)
         self.assertIn(
             ("issue", "Duplicate affected feature"),
             check.details,
         )
         self.assertIn(("data_source", "evaluation"), check.details)
-        self.assertIn(("data_source", "ground_truth"), check.details)
 
     def test_evt07_leaves_invalid_json_to_evt06(self):
         self.dataset.events.loc[0, "affected_features"] = "[invalid"
