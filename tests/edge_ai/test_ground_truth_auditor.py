@@ -1638,6 +1638,26 @@ class TestEventParameterSemanticAuditor(unittest.TestCase):
 
         self.assertEqual(check.status, InspectionStatus.FAIL)
         self.assertIn(("field", "event_count"), check.details)
+    def test_evt09_rejects_burst_clusters_out_of_temporal_order(self):
+        burst_rows = self.dataset.events.index[
+            self.dataset.events["scenario"].eq("burst_anomalies")
+        ]
+
+        for row_index in burst_rows:
+            parameters = self._parameters(row_index)
+            cluster_id = parameters["cluster_id"]
+
+            if cluster_id in (1, 2):
+                parameters["cluster_id"] = 3 - cluster_id
+                self._store_parameters(row_index, parameters)
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(
+            ("field", "cluster_temporal_order"),
+            check.details,
+        )
 
     def test_evt09_rejects_inconsistent_burst_inter_event_gap(self):
         burst_rows = self.dataset.events[

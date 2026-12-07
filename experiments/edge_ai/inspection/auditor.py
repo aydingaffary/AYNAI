@@ -2222,7 +2222,35 @@ class GroundTruthAuditor:
                     sorted(clusters),
                     "Burst cluster identifiers are incomplete or invalid",
                 )
+            cluster_ranges = []
 
+            for cluster_id, cluster_events in clusters.items():
+                if len(cluster_events) == 5:
+                    cluster_ranges.append(
+                        (
+                            min(event["start"] for event in cluster_events),
+                            cluster_id,
+                        )
+                    )
+
+            chronological_cluster_ids = [
+                cluster_id
+                for _, cluster_id in sorted(cluster_ranges)
+            ]
+
+            if (
+                len(cluster_ranges) == 3
+                and chronological_cluster_ids != [1, 2, 3]
+            ):
+                add_issue(
+                    "*",
+                    "burst_anomalies",
+                    "*",
+                    "cluster_temporal_order",
+                    [1, 2, 3],
+                    chronological_cluster_ids,
+                    "Burst clusters must follow chronological cluster ID order",
+                )
             for cluster_id, cluster_events in clusters.items():
                 ordered = sorted(
                     cluster_events,
