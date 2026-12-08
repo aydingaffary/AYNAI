@@ -1594,6 +1594,23 @@ class TestEventParameterSemanticAuditor(unittest.TestCase):
         self.assertEqual(len(self.dataset.events), 27)
         self.assertEqual(check.status, InspectionStatus.PASS, check.details)
 
+    def test_evt09_rejects_noncanonical_gradual_drift_duration(self):
+        row_index = self._scenario_row_index("gradual_drift")
+
+        start = int(self.dataset.events.at[row_index, "start_index"])
+        self.dataset.events.at[row_index, "end_index"] = start + 59
+
+        parameters = self._parameters(row_index)
+        parameters["duration_samples"] = 59
+        self._store_parameters(row_index, parameters)
+
+        check = self._get_evt09()
+
+        self.assertEqual(check.status, InspectionStatus.FAIL)
+        self.assertIn(
+            ("field", "duration_samples"),
+            check.details,
+        )
     def test_evt09_rejects_additional_parameter_keys(self):
         row_index = self._scenario_row_index("sudden_spike")
         parameters = self._parameters(row_index)

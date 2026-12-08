@@ -1966,6 +1966,13 @@ class GroundTruthAuditor:
                 elif scenario == "gradual_drift":
                     start_multiplier = parameters["start_multiplier"]
                     end_multiplier = parameters["end_multiplier"]
+                    require(
+                        duration == 60,
+                        "duration_samples",
+                        60,
+                        duration,
+                        "Gradual drift events must contain exactly 60 samples",
+                    )
                     valid_end = (
                         close(end_multiplier, 2.0)
                         or close(end_multiplier, 3.0)
