@@ -135,6 +135,42 @@ class TestNetworkAwareEvaluator(unittest.TestCase):
                 ],
             )
 
+    def test_segment_summary_contains_all_scheduled_features(self):
+        result = self.evaluator.evaluate(self.data, self.schedule)
+
+        self.assertEqual(len(result.segment_summary), 4)
+        self.assertEqual(
+            set(result.segment_summary["feature"]),
+            set(NETWORK_FEATURES),
+        )
+
+    def test_segment_summary_reports_correct_interval(self):
+        result = self.evaluator.evaluate(self.data, self.schedule)
+
+        summary = result.segment_summary
+
+        self.assertTrue((summary["profile"] == "congestion").all())
+        self.assertTrue((summary["start_index"] == 1).all())
+        self.assertTrue((summary["end_index"] == 4).all())
+        self.assertTrue((summary["record_count"] == 3).all())
+
+    def test_segment_summary_calculates_latency_change(self):
+        result = self.evaluator.evaluate(self.data, self.schedule)
+
+        latency = (
+            result.segment_summary
+            .set_index("feature")
+            .loc["latency_ms"]
+        )
+
+        self.assertAlmostEqual(latency["baseline_mean"], 14.0)
+        self.assertAlmostEqual(latency["affected_mean"], 48.0)
+        self.assertAlmostEqual(latency["absolute_change"], 34.0)
+        self.assertAlmostEqual(
+            latency["relative_change_pct"],
+            (34.0 / 14.0) * 100,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
