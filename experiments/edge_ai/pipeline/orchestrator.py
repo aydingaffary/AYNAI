@@ -1,7 +1,8 @@
+
 """Orchestration of reproducible Edge AI experiments."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
@@ -11,6 +12,10 @@ from experiments.edge_ai.config import (
     DEFAULT_CONFIG,
     ExperimentConfig,
     TelemetryBaseline,
+)
+from experiments.edge_ai.evaluation.anomaly_detection import (
+    AnomalyDetectionEvaluator,
+    AnomalyDetectionReport,
 )
 from experiments.edge_ai.inspection.auditor import GroundTruthAuditor
 from experiments.edge_ai.inspection.loader import DatasetLoader
@@ -39,6 +44,7 @@ class ExperimentReport:
     manifest_report: ManifestValidationResult | None
     structural_report: StructuralInspectionReport | None
     audit_report: GroundTruthAuditReport | None
+    anomaly_report: AnomalyDetectionReport | None
     seeds_loaded: tuple[int, ...]
     loading_errors: tuple[str, ...]
     errors: tuple[str, ...]
@@ -48,7 +54,7 @@ class ExperimentReport:
 
 
 class ExperimentOrchestrator:
-    """Coordinate dataset preparation, loading, inspection, and audit."""
+    """Coordinate dataset preparation, loading, inspection, and evaluation."""
 
     VALID_MODES = ("existing", "build")
 
@@ -101,6 +107,7 @@ class ExperimentOrchestrator:
         mode: Literal["existing", "build"] = "existing",
         *,
         overwrite: bool = False,
+        evaluate_anomalies: bool = False,
     ) -> ExperimentReport:
         """Run the experiment and preserve reports from completed stages."""
 
@@ -112,13 +119,17 @@ class ExperimentOrchestrator:
         if not isinstance(overwrite, bool):
             raise TypeError("overwrite must be a boolean.")
 
-        started_at = datetime.now(timezone.utc).isoformat()
+        if not isinstance(evaluate_anomalies, bool):
+            raise TypeError("evaluate_anomalies must be a boolean.")
+
+        started_at = datetime.now(UTC).isoformat()
         start_time = perf_counter()
 
         build_report = None
         manifest_report = None
         structural_report = None
         audit_report = None
+        anomaly_report = None
 
         seeds_loaded: list[int] = []
         loading_errors: list[str] = []
@@ -142,6 +153,7 @@ class ExperimentOrchestrator:
                 manifest_report=manifest_report,
                 structural_report=structural_report,
                 audit_report=audit_report,
+                anomaly_report=anomaly_report,
                 seeds_loaded=tuple(seeds_loaded),
                 loading_errors=tuple(loading_errors),
                 errors=tuple(errors),
@@ -159,7 +171,7 @@ class ExperimentOrchestrator:
                     baseline=self.baseline,
                     overwrite=overwrite,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(self._exception_message("Dataset build", exc))
                 statuses.append(InspectionStatus.FAIL)
                 return make_report()
@@ -173,7 +185,7 @@ class ExperimentOrchestrator:
             )
             snapshot = loader.prepare_manifest(check_files=True)
             manifest_report = snapshot.validation
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # noqa: BLE001
             errors.append(
                 self._exception_message("Manifest preparation", exc)
             )
@@ -198,7 +210,7 @@ class ExperimentOrchestrator:
                 )
                 loaded_datasets.append(dataset)
                 seeds_loaded.append(seed)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 loading_errors.append(
                     self._exception_message(f"Seed {seed} loading", exc)
                 )
@@ -216,7 +228,7 @@ class ExperimentOrchestrator:
             statuses.append(structural_report.status)
             errors.extend(structural_report.errors)
             warnings.extend(structural_report.warnings)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             errors.append(
                 self._exception_message("Structural inspection", exc)
             )
@@ -233,10 +245,32 @@ class ExperimentOrchestrator:
                 audit_manifest,
             )
             statuses.append(audit_report.status)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             errors.append(
                 self._exception_message("Ground Truth audit", exc)
             )
             statuses.append(InspectionStatus.FAIL)
+
+        # Stage 6: Optional anomaly detection evaluation.
+        # Evaluation requires a successful Ground Truth audit.
+        if (
+            evaluate_anomalies
+            and loaded_datasets
+            and audit_report is not None
+            and audit_report.status == InspectionStatus.PASS
+        ):
+            try:
+                evaluator = AnomalyDetectionEvaluator()
+                anomaly_report = evaluator.evaluate(
+                    tuple(loaded_datasets)
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    self._exception_message(
+                        "Anomaly detection evaluation",
+                        exc,
+                    )
+                )
+                statuses.append(InspectionStatus.FAIL)
 
         return make_report()
