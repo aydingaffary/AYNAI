@@ -9,14 +9,15 @@ import pandas as pd
 
 from experiments.edge_ai.config import ExperimentConfig
 from experiments.edge_ai.inspection.models import (
+    AuditCheckResult,
+    GroundTruthAuditReport,
     InspectionStatus,
     ManifestValidationResult,
+    SeedAuditResult,
     StructuralInspectionReport,
-    GroundTruthAuditReport,
 )
 from experiments.edge_ai.pipeline.orchestrator import (
     ExperimentOrchestrator,
-    ExperimentReport,
 )
 
 
@@ -69,10 +70,27 @@ class TestExperimentOrchestrator(unittest.TestCase):
     def _valid_audit_report(self):
         return GroundTruthAuditReport(seed_results=())
 
+
+    def _audit_report_with_status(self, status):
+        check = AuditCheckResult(
+            check_id="test_check",
+            name="Test audit check",
+            status=status,
+            message="Test audit result",
+        )
+        seed_result = SeedAuditResult(
+            seed=1000,
+            checks=(check,),
+            dataset_count=6,
+        )
+        return GroundTruthAuditReport(
+            seed_results=(seed_result,),
+        )
     @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
     @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
     @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
     @patch("experiments.edge_ai.pipeline.orchestrator.build_datasets")
+    
     def test_existing_mode_does_not_build_datasets(
         self,
         build_mock,
@@ -442,7 +460,128 @@ class TestExperimentOrchestrator(unittest.TestCase):
                 call.kwargs["snapshot"],
                 loader.prepare_manifest.return_value,
             )
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.AnomalyDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_anomaly_evaluation_runs_when_enabled_and_audit_passes(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
 
+        datasets = self._valid_datasets()
+        loader.load_seed_dataset.side_effect = datasets
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        anomaly_result = Mock()
+        evaluator_class.return_value.evaluate.return_value = anomaly_result
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run(evaluate_anomalies=True)
+
+        evaluator_class.assert_called_once_with()
+        evaluator_class.return_value.evaluate.assert_called_once_with(
+            datasets
+        )
+        self.assertIs(report.anomaly_report, anomaly_result)
+        self.assertEqual(report.status, InspectionStatus.PASS)
+
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.AnomalyDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_anomaly_evaluation_is_skipped_when_audit_fails(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+        loader.load_seed_dataset.side_effect = self._valid_datasets()
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.FAIL)
+        )
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run(evaluate_anomalies=True)
+
+        evaluator_class.assert_not_called()
+        self.assertIsNone(report.anomaly_report)
+
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.AnomalyDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_anomaly_evaluation_failure_is_recorded(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+        loader.load_seed_dataset.side_effect = self._valid_datasets()
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        evaluator_class.return_value.evaluate.side_effect = RuntimeError(
+            "evaluation error"
+        )
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run(evaluate_anomalies=True)
+
+        evaluator_class.return_value.evaluate.assert_called_once()
+        self.assertIsNone(report.anomaly_report)
+        self.assertEqual(report.status, InspectionStatus.FAIL)
+        self.assertTrue(
+            any(
+                "Anomaly detection evaluation" in error
+                and "evaluation error" in error
+                for error in report.errors
+            )
+        )
 
 if __name__ == "__main__":
     unittest.main()
