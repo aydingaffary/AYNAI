@@ -143,10 +143,15 @@ class TestAnomalyDetectionEvaluator(unittest.TestCase):
             self.evaluator.feature_columns,
             FEATURE_COLUMNS,
         )
-        self.assertEqual(
-            self.evaluator.model.n_features_in_,
-            len(FEATURE_COLUMNS),
-        )
+
+        model = self.evaluator.model
+        self.assertIsNotNone(model)
+
+        if model is not None:
+            self.assertEqual(
+                getattr(model, "n_features_in_"),
+                len(FEATURE_COLUMNS),
+            )
 
     def test_rejects_non_dataframe_features(self):
         with self.assertRaises(TypeError):
