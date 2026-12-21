@@ -17,6 +17,10 @@ from experiments.edge_ai.evaluation.anomaly_detection import (
     AnomalyDetectionEvaluator,
     AnomalyDetectionReport,
 )
+from experiments.edge_ai.evaluation.drift_detection import (
+    DriftDetectionEvaluator,
+    DriftDetectionReport,
+)
 from experiments.edge_ai.inspection.auditor import GroundTruthAuditor
 from experiments.edge_ai.inspection.loader import DatasetLoader
 from experiments.edge_ai.inspection.models import (
@@ -45,6 +49,7 @@ class ExperimentReport:
     structural_report: StructuralInspectionReport | None
     audit_report: GroundTruthAuditReport | None
     anomaly_report: AnomalyDetectionReport | None
+    drift_report: DriftDetectionReport | None
     seeds_loaded: tuple[int, ...]
     loading_errors: tuple[str, ...]
     errors: tuple[str, ...]
@@ -108,6 +113,7 @@ class ExperimentOrchestrator:
         *,
         overwrite: bool = False,
         evaluate_anomalies: bool = False,
+        evaluate_drift: bool = False,
     ) -> ExperimentReport:
         """Run the experiment and preserve reports from completed stages."""
 
@@ -122,6 +128,9 @@ class ExperimentOrchestrator:
         if not isinstance(evaluate_anomalies, bool):
             raise TypeError("evaluate_anomalies must be a boolean.")
 
+        if not isinstance(evaluate_drift, bool):
+            raise TypeError("evaluate_drift must be a boolean.")
+
         started_at = datetime.now(UTC).isoformat()
         start_time = perf_counter()
 
@@ -130,6 +139,7 @@ class ExperimentOrchestrator:
         structural_report = None
         audit_report = None
         anomaly_report = None
+        drift_report = None
 
         seeds_loaded: list[int] = []
         loading_errors: list[str] = []
@@ -154,6 +164,7 @@ class ExperimentOrchestrator:
                 structural_report=structural_report,
                 audit_report=audit_report,
                 anomaly_report=anomaly_report,
+                drift_report=drift_report,
                 seeds_loaded=tuple(seeds_loaded),
                 loading_errors=tuple(loading_errors),
                 errors=tuple(errors),
@@ -185,7 +196,7 @@ class ExperimentOrchestrator:
             )
             snapshot = loader.prepare_manifest(check_files=True)
             manifest_report = snapshot.validation
-        except Exception as exc:  # noqa: BLE001  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             errors.append(
                 self._exception_message("Manifest preparation", exc)
             )
@@ -268,6 +279,23 @@ class ExperimentOrchestrator:
                 errors.append(
                     self._exception_message(
                         "Anomaly detection evaluation",
+                        exc,
+                    )
+                )
+                statuses.append(InspectionStatus.FAIL)
+
+        # Stage 7: Optional drift detection evaluation.
+        # Drift evaluation is independent of the Ground Truth audit outcome.
+        if evaluate_drift and loaded_datasets:
+            try:
+                evaluator = DriftDetectionEvaluator()
+                drift_report = evaluator.evaluate(
+                    tuple(loaded_datasets)
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    self._exception_message(
+                        "Drift detection evaluation",
                         exc,
                     )
                 )

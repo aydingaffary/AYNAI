@@ -583,5 +583,170 @@ class TestExperimentOrchestrator(unittest.TestCase):
             )
         )
 
+
+
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.DriftDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_drift_evaluation_runs_when_enabled(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+
+        datasets = self._valid_datasets()
+        loader.load_seed_dataset.side_effect = datasets
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        drift_result = Mock()
+        evaluator_class.return_value.evaluate.return_value = drift_result
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run(evaluate_drift=True)
+
+        evaluator_class.assert_called_once_with()
+        evaluator_class.return_value.evaluate.assert_called_once_with(
+            datasets
+        )
+        self.assertIs(report.drift_report, drift_result)
+        self.assertEqual(report.status, InspectionStatus.PASS)
+
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.DriftDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_drift_evaluation_runs_when_audit_fails(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+        loader.load_seed_dataset.side_effect = self._valid_datasets()
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.FAIL)
+        )
+
+        drift_result = Mock()
+        evaluator_class.return_value.evaluate.return_value = drift_result
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run(evaluate_drift=True)
+
+        evaluator_class.assert_called_once_with()
+        evaluator_class.return_value.evaluate.assert_called_once()
+        self.assertIs(report.drift_report, drift_result)
+        self.assertEqual(report.status, InspectionStatus.FAIL)
+
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.DriftDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_drift_evaluation_failure_is_recorded(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+        loader.load_seed_dataset.side_effect = self._valid_datasets()
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        evaluator_class.return_value.evaluate.side_effect = RuntimeError(
+            "drift evaluation error"
+        )
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run(evaluate_drift=True)
+
+        evaluator_class.return_value.evaluate.assert_called_once()
+        self.assertIsNone(report.drift_report)
+        self.assertEqual(report.status, InspectionStatus.FAIL)
+        self.assertTrue(
+            any(
+                "Drift detection evaluation" in error
+                and "drift evaluation error" in error
+                for error in report.errors
+            )
+        )
+
+    @patch(
+        "experiments.edge_ai.pipeline.orchestrator.DriftDetectionEvaluator"
+    )
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_drift_evaluation_is_disabled_by_default(
+        self,
+        loader_class,
+        structural_class,
+        auditor_class,
+        evaluator_class,
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+        loader.load_seed_dataset.side_effect = self._valid_datasets()
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir,
+            config=self.config,
+        )
+
+        report = orchestrator.run()
+
+        evaluator_class.assert_not_called()
+        self.assertIsNone(report.drift_report)
+
+
 if __name__ == "__main__":
     unittest.main()
