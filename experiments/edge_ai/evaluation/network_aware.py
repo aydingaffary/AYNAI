@@ -1,4 +1,3 @@
-
 """Network-aware evaluation utilities for Edge AI experiments."""
 
 from __future__ import annotations
@@ -21,12 +20,42 @@ NETWORK_FEATURES = (
 
 @dataclass(frozen=True)
 class NetworkAwareResult:
-    """Results of applying network conditions to an evaluation dataset."""
+    """Results of applying network conditions to one evaluation dataset."""
 
     baseline: pd.DataFrame
     network_affected: pd.DataFrame
     qos_summary: pd.DataFrame
     segment_summary: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class NetworkAwareSeedResult:
+    """Network-aware evaluation result for one experiment seed."""
+
+    seed: int
+    result: NetworkAwareResult
+
+
+@dataclass(frozen=True)
+class NetworkAwareReport:
+    """Aggregated network-aware evaluation across experiment seeds."""
+
+    seed_results: tuple[NetworkAwareSeedResult, ...]
+
+    @property
+    def seeds_evaluated(self) -> tuple[int, ...]:
+        """Return the seeds with successfully completed evaluations."""
+
+        return tuple(item.seed for item in self.seed_results)
+
+    @property
+    def results_by_seed(self) -> dict[int, NetworkAwareResult]:
+        """Return individual evaluation results indexed by seed."""
+
+        return {
+            item.seed: item.result
+            for item in self.seed_results
+        }
 
 
 class NetworkAwareEvaluator:

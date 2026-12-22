@@ -1,4 +1,3 @@
-
 """Orchestration of reproducible Edge AI experiments."""
 
 from dataclasses import dataclass
@@ -20,6 +19,11 @@ from experiments.edge_ai.evaluation.anomaly_detection import (
 from experiments.edge_ai.evaluation.drift_detection import (
     DriftDetectionEvaluator,
     DriftDetectionReport,
+)
+from experiments.edge_ai.evaluation.network_aware import (
+    NetworkAwareEvaluator,
+    NetworkAwareReport,
+    NetworkAwareSeedResult,
 )
 from experiments.edge_ai.inspection.auditor import GroundTruthAuditor
 from experiments.edge_ai.inspection.loader import DatasetLoader
@@ -50,6 +54,7 @@ class ExperimentReport:
     audit_report: GroundTruthAuditReport | None
     anomaly_report: AnomalyDetectionReport | None
     drift_report: DriftDetectionReport | None
+    network_report: NetworkAwareReport | None
     seeds_loaded: tuple[int, ...]
     loading_errors: tuple[str, ...]
     errors: tuple[str, ...]
@@ -114,6 +119,8 @@ class ExperimentOrchestrator:
         overwrite: bool = False,
         evaluate_anomalies: bool = False,
         evaluate_drift: bool = False,
+        evaluate_network: bool = False,
+        network_schedule: list[dict] | None = None,
     ) -> ExperimentReport:
         """Run the experiment and preserve reports from completed stages."""
 
@@ -131,6 +138,27 @@ class ExperimentOrchestrator:
         if not isinstance(evaluate_drift, bool):
             raise TypeError("evaluate_drift must be a boolean.")
 
+        if not isinstance(evaluate_network, bool):
+            raise TypeError("evaluate_network must be a boolean.")
+
+        if evaluate_network:
+            if not isinstance(network_schedule, list):
+                raise TypeError(
+                    "network_schedule must be a list when "
+                    "evaluate_network is enabled."
+                )
+
+            if not network_schedule:
+                raise ValueError(
+                    "network_schedule must not be empty when "
+                    "evaluate_network is enabled."
+                )
+
+            if not all(isinstance(segment, dict) for segment in network_schedule):
+                raise TypeError(
+                    "every network_schedule entry must be a dictionary."
+                )
+
         started_at = datetime.now(UTC).isoformat()
         start_time = perf_counter()
 
@@ -140,6 +168,7 @@ class ExperimentOrchestrator:
         audit_report = None
         anomaly_report = None
         drift_report = None
+        network_report = None
 
         seeds_loaded: list[int] = []
         loading_errors: list[str] = []
@@ -165,6 +194,7 @@ class ExperimentOrchestrator:
                 audit_report=audit_report,
                 anomaly_report=anomaly_report,
                 drift_report=drift_report,
+                network_report=network_report,
                 seeds_loaded=tuple(seeds_loaded),
                 loading_errors=tuple(loading_errors),
                 errors=tuple(errors),
@@ -300,5 +330,55 @@ class ExperimentOrchestrator:
                     )
                 )
                 statuses.append(InspectionStatus.FAIL)
+
+        # Stage 8: Optional network-aware evaluation.
+        # Uses each seed's original evaluation baseline.
+        # It is independent of the Ground Truth audit outcome.
+                # Stage 8: Optional network-aware evaluation.
+        # Uses each seed's original evaluation baseline.
+        # It is independent of the Ground Truth audit outcome.
+                # Stage 8: Optional network-aware evaluation.
+        # Uses each seed's original evaluation baseline.
+        # It is independent of the Ground Truth audit outcome.
+        if evaluate_network and loaded_datasets:
+            seed_results: list[NetworkAwareSeedResult] = []
+
+            try:
+                evaluator = NetworkAwareEvaluator()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    self._exception_message(
+                        "Network-aware evaluator initialization",
+                        exc,
+                    )
+                )
+                statuses.append(InspectionStatus.FAIL)
+            else:
+                assert network_schedule is not None
+
+                for dataset in loaded_datasets:
+                    try:
+                        result = evaluator.evaluate(
+                            dataset.evaluation_base,
+                            network_schedule,
+                        )
+                        seed_results.append(
+                            NetworkAwareSeedResult(
+                                seed=dataset.seed,
+                                result=result,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(
+                            self._exception_message(
+                                f"Network-aware evaluation for seed {dataset.seed}",
+                                exc,
+                            )
+                        )
+                        statuses.append(InspectionStatus.FAIL)
+
+            network_report = NetworkAwareReport(
+                seed_results=tuple(seed_results)
+            )
 
         return make_report()

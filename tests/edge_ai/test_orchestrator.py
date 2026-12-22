@@ -748,5 +748,208 @@ class TestExperimentOrchestrator(unittest.TestCase):
         self.assertIsNone(report.drift_report)
 
 
+    @patch("experiments.edge_ai.pipeline.orchestrator.NetworkAwareEvaluator")
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_network_evaluation_is_disabled_by_default(
+        self, loader_class, structural_class, auditor_class, evaluator_class
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+        loader.load_seed_dataset.side_effect = self._valid_datasets()
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir, config=self.config
+        )
+        report = orchestrator.run()
+
+        evaluator_class.assert_not_called()
+        self.assertIsNone(report.network_report)
+
+    @patch("experiments.edge_ai.pipeline.orchestrator.NetworkAwareEvaluator")
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_network_evaluation_uses_evaluation_base_for_each_seed(
+        self, loader_class, structural_class, auditor_class, evaluator_class
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+
+        first_dataset = Mock(seed=1000)
+        first_dataset.evaluation_base = pd.DataFrame({"value": [1, 2]})
+        second_dataset = Mock(seed=1001)
+        second_dataset.evaluation_base = pd.DataFrame({"value": [3, 4]})
+        datasets = (first_dataset, second_dataset)
+        loader.load_seed_dataset.side_effect = datasets
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        first_result = Mock(name="first_network_result")
+        second_result = Mock(name="second_network_result")
+        evaluator = evaluator_class.return_value
+        evaluator.evaluate.side_effect = [first_result, second_result]
+
+        schedule = [
+            {"profile": "congestion", "start_index": 0, "end_index": 2}
+        ]
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir, config=self.config
+        )
+        report = orchestrator.run(
+            evaluate_network=True,
+            network_schedule=schedule,
+        )
+
+        evaluator_class.assert_called_once_with()
+        self.assertEqual(evaluator.evaluate.call_count, 2)
+
+        first_call, second_call = evaluator.evaluate.call_args_list
+        self.assertIs(first_call.args[0], first_dataset.evaluation_base)
+        self.assertIs(second_call.args[0], second_dataset.evaluation_base)
+        self.assertIs(first_call.args[1], schedule)
+        self.assertIs(second_call.args[1], schedule)
+
+        self.assertEqual(report.network_report.seeds_evaluated, (1000, 1001))
+        self.assertIs(
+            report.network_report.results_by_seed[1000], first_result
+        )
+        self.assertIs(
+            report.network_report.results_by_seed[1001], second_result
+        )
+        self.assertEqual(report.status, InspectionStatus.PASS)
+
+    @patch("experiments.edge_ai.pipeline.orchestrator.NetworkAwareEvaluator")
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_network_evaluation_runs_when_audit_fails(
+        self, loader_class, structural_class, auditor_class, evaluator_class
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+
+        datasets = self._valid_datasets()
+        for dataset in datasets:
+            dataset.evaluation_base = pd.DataFrame({"value": [1, 2]})
+        loader.load_seed_dataset.side_effect = datasets
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.FAIL)
+        )
+
+        evaluator_class.return_value.evaluate.side_effect = [Mock(), Mock()]
+        schedule = [
+            {"profile": "congestion", "start_index": 0, "end_index": 2}
+        ]
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir, config=self.config
+        )
+        report = orchestrator.run(
+            evaluate_network=True,
+            network_schedule=schedule,
+        )
+
+        evaluator_class.assert_called_once_with()
+        self.assertEqual(
+            evaluator_class.return_value.evaluate.call_count, 2
+        )
+        self.assertIsNotNone(report.network_report)
+        self.assertEqual(report.status, InspectionStatus.FAIL)
+
+    @patch("experiments.edge_ai.pipeline.orchestrator.NetworkAwareEvaluator")
+    @patch("experiments.edge_ai.pipeline.orchestrator.GroundTruthAuditor")
+    @patch("experiments.edge_ai.pipeline.orchestrator.StructuralInspector")
+    @patch("experiments.edge_ai.pipeline.orchestrator.DatasetLoader")
+    def test_network_evaluation_records_per_seed_failure_and_continues(
+        self, loader_class, structural_class, auditor_class, evaluator_class
+    ):
+        loader = loader_class.return_value
+        loader.prepare_manifest.return_value = self._valid_snapshot()
+
+        datasets = self._valid_datasets()
+        for dataset in datasets:
+            dataset.evaluation_base = pd.DataFrame({"value": [1, 2]})
+        loader.load_seed_dataset.side_effect = datasets
+
+        structural_class.return_value.inspect_datasets.return_value = (
+            self._valid_structural_report()
+        )
+        auditor_class.return_value.audit.return_value = (
+            self._audit_report_with_status(InspectionStatus.PASS)
+        )
+
+        successful_result = Mock(name="successful_network_result")
+        evaluator_class.return_value.evaluate.side_effect = [
+            successful_result,
+            RuntimeError("network evaluation failed"),
+        ]
+        schedule = [
+            {"profile": "congestion", "start_index": 0, "end_index": 2}
+        ]
+
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir, config=self.config
+        )
+        report = orchestrator.run(
+            evaluate_network=True,
+            network_schedule=schedule,
+        )
+
+        self.assertEqual(
+            evaluator_class.return_value.evaluate.call_count, 2
+        )
+        self.assertEqual(report.network_report.seeds_evaluated, (1000,))
+        self.assertIs(
+            report.network_report.results_by_seed[1000], successful_result
+        )
+        self.assertEqual(report.status, InspectionStatus.FAIL)
+        self.assertTrue(
+            any(
+                "Network-aware evaluation for seed 1001" in error
+                and "network evaluation failed" in error
+                for error in report.errors
+            )
+        )
+
+    def test_network_evaluation_rejects_invalid_schedules(self):
+        orchestrator = ExperimentOrchestrator(
+            self.dataset_dir, config=self.config
+        )
+
+        invalid_cases = (
+            (None, TypeError),
+            ([], ValueError),
+            ([None], TypeError),
+        )
+        for schedule, expected_exception in invalid_cases:
+            with (
+                self.subTest(schedule=schedule),
+                self.assertRaises(expected_exception),
+            ):
+                orchestrator.run(
+                        evaluate_network=True,
+                        network_schedule=schedule,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
