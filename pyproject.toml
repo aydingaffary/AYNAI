@@ -12,6 +12,7 @@ dependencies = [
     "numpy",
     "pandas",
     "scikit-learn",
+    "dnspython>=2.7,<3",
 ]
 
 [tool.setuptools]
