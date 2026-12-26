@@ -315,3 +315,90 @@ def test_extract_records_skips_unsupported_record_types() -> None:
 
     assert len(records) == 1
     assert records[0].record_type == DNSRecordType.A
+
+
+@pytest.mark.parametrize(
+    ("response_code", "expected_status"),
+    [
+        ("SERVFAIL", DNSQueryStatus.SERVFAIL),
+        ("REFUSED", DNSQueryStatus.REFUSED),
+    ],
+)
+@patch("dns.resolver.Resolver")
+def test_no_nameservers_classifies_response_code(
+    mock_resolver_class: MagicMock,
+    response_code: str,
+    expected_status: DNSQueryStatus,
+) -> None:
+    import dns.message
+
+    resolver = mock_resolver_class.return_value
+    request = dns.message.make_query("example.com", "A")
+
+    resolver.resolve.side_effect = dns.resolver.NoNameservers(
+        request=request,
+        errors=[
+            ("8.8.8.8", False, 53, response_code, None),
+        ],
+    )
+
+    results = DNSMeasurementEngine().query(
+        "example.com",
+        DNSRecordType.A,
+        ("8.8.8.8",),
+    )
+
+    assert results[0].status == expected_status
+    assert results[0].records == ()
+    assert results[0].error is not None
+
+
+@patch("dns.resolver.Resolver")
+def test_no_nameservers_mixed_response_codes_remain_error(
+    mock_resolver_class: MagicMock,
+) -> None:
+    import dns.message
+
+    resolver = mock_resolver_class.return_value
+    request = dns.message.make_query("example.com", "A")
+
+    resolver.resolve.side_effect = dns.resolver.NoNameservers(
+        request=request,
+        errors=[
+            ("8.8.8.8", False, 53, "SERVFAIL", None),
+            ("1.1.1.1", False, 53, "REFUSED", None),
+        ],
+    )
+
+    results = DNSMeasurementEngine().query(
+        "example.com",
+        DNSRecordType.A,
+        ("8.8.8.8",),
+    )
+
+    assert results[0].status == DNSQueryStatus.ERROR
+
+
+@patch("dns.resolver.Resolver")
+def test_no_nameservers_unknown_response_code_remains_error(
+    mock_resolver_class: MagicMock,
+) -> None:
+    import dns.message
+
+    resolver = mock_resolver_class.return_value
+    request = dns.message.make_query("example.com", "A")
+
+    resolver.resolve.side_effect = dns.resolver.NoNameservers(
+        request=request,
+        errors=[
+            ("8.8.8.8", False, 53, "FORMERR", None),
+        ],
+    )
+
+    results = DNSMeasurementEngine().query(
+        "example.com",
+        DNSRecordType.A,
+        ("8.8.8.8",),
+    )
+
+    assert results[0].status == DNSQueryStatus.ERROR

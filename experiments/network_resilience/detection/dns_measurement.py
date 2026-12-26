@@ -187,11 +187,25 @@ class DNSMeasurementEngine:
             )
 
         except dns.resolver.NoNameservers as exc:
+            errors = exc.kwargs.get("errors", [])
+            error_codes = {
+                error[3]
+                for error in errors
+                if len(error) > 3
+            }
+
+            status = DNSQueryStatus.ERROR
+
+            if error_codes == {"SERVFAIL"}:
+                status = DNSQueryStatus.SERVFAIL
+            elif error_codes == {"REFUSED"}:
+                status = DNSQueryStatus.REFUSED
+
             return self._failure_result(
                 domain,
                 record_type,
                 nameserver,
-                DNSQueryStatus.ERROR,
+                status,
                 f"No usable DNS nameserver response: {exc}",
                 started_at,
             )
