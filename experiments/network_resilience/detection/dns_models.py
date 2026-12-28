@@ -27,12 +27,13 @@ class DNSQueryStatus(str, Enum):
 
 
 class DNSAnomalyType(str, Enum):
-    RESOLUTION_FAILURE = "RESOLUTION_FAILURE"
-    RESPONSE_INCONSISTENCY = "RESPONSE_INCONSISTENCY"
-    POSSIBLE_SPOOFING = "POSSIBLE_SPOOFING"
-    RESPONSE_MANIPULATION = "RESPONSE_MANIPULATION"
-    TIMEOUT = "TIMEOUT"
-    NONE = "NONE"
+    RESOLUTION_FAILURE = "resolution_failure"
+    RESPONSE_INCONSISTENCY = "response_inconsistency"
+    POSSIBLE_SPOOFING = "possible_spoofing"
+    RESPONSE_MANIPULATION = "response_manipulation"
+    TIMEOUT = "timeout"
+    INCONCLUSIVE = "inconclusive"
+    NONE = "none"
 
 
 class DNSComparisonStatus(str, Enum):
